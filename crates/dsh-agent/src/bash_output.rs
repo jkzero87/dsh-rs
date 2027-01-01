@@ -54,8 +54,9 @@ pub struct BashResult<'a> {
 }
 
 /// Pushes one stream's text into `out`, followed by the truncation note
-/// when the stream was truncated.
-fn push_stream(out: &mut String, stream: &Stream) {
+/// when the stream was truncated. Public so the job tools cut a read the
+/// same way a bash capture cuts its streams (the bash cap, the same note).
+pub fn push_stream(out: &mut String, stream: &Stream) {
     out.push_str(stream.text);
     if !stream.truncated {
         return;

@@ -238,6 +238,13 @@ pub struct JobView {
 pub struct JobRead {
     pub stdout: String,
     pub stderr: String,
+    /// Whether each stream's delta passed the bash keep cap ([`dsh_exec::KEEP`]):
+    /// the text is the last [`dsh_exec::KEEP`] bytes (the bash tool's cut), and
+    /// the file the full stream lives in rides along when one exists.
+    pub stdout_truncated: bool,
+    pub stdout_spill_path: Option<String>,
+    pub stderr_truncated: bool,
+    pub stderr_spill_path: Option<String>,
     pub lossy: bool,
     pub lossy_paths: Vec<String>,
     pub status: JobStatus,
@@ -421,6 +428,20 @@ impl JobRegistry {
         let err_delta = read_one(true, record.err_cursor, err_total);
         record.out_cursor = out_total;
         record.err_cursor = err_total;
+        // The bash cap on the delta (2026-12-31: one job_output result put
+        // about 107,000 tokens in the conversation): the same limit and the
+        // same way as the bash tool — the last [`dsh_exec::KEEP`] bytes stay,
+        // and the file the full stream lives in is named when the delta
+        // passed the cap. The spill file is the stream's own file, the one
+        // `captured` names.
+        let out_spill = (out_delta.len() > dsh_exec::KEEP)
+            .then(|| record.process.captured(false).spill_path)
+            .flatten();
+        let err_spill = (err_delta.len() > dsh_exec::KEEP)
+            .then(|| record.process.captured(true).spill_path)
+            .flatten();
+        let (stdout, stdout_truncated, stdout_spill) = cut_delta(&out_delta, out_spill);
+        let (stderr, stderr_truncated, stderr_spill) = cut_delta(&err_delta, err_spill);
         // dsh's ring is lossy once bytes are evicted unread; dsh-rs keeps
         // every stream byte up to the spill cap, so a stream is lossy only
         // once it outgrew the cap (the file dropped the rest).
@@ -435,8 +456,12 @@ impl JobRegistry {
             }
         }
         Ok(JobRead {
-            stdout: String::from_utf8_lossy(&out_delta).into_owned(),
-            stderr: String::from_utf8_lossy(&err_delta).into_owned(),
+            stdout,
+            stderr,
+            stdout_truncated,
+            stdout_spill_path: stdout_spill,
+            stderr_truncated,
+            stderr_spill_path: stderr_spill,
             lossy,
             lossy_paths,
             status: record.status,
@@ -816,20 +841,50 @@ pub fn render_job_output(read: &JobRead) -> String {
     )
 }
 
+/// One stream's delta cut to the bash keep cap: the last [`dsh_exec::KEEP`]
+/// bytes — the same cut the bash capture makes — and the file the full
+/// stream lives in, named when the delta passed the cap.
+fn cut_delta(delta: &[u8], spill_path: Option<PathBuf>) -> (String, bool, Option<String>) {
+    if delta.len() <= dsh_exec::KEEP {
+        return (String::from_utf8_lossy(delta).into_owned(), false, None);
+    }
+    let from = delta.len() - dsh_exec::KEEP;
+    (
+        String::from_utf8_lossy(&delta[from..]).into_owned(),
+        true,
+        spill_path.map(|path| path.to_string_lossy().into_owned()),
+    )
+}
+
 /// The delta text of one read (tool-jobs `renderModelDelta`): stdout, then
 /// stderr under its `[stderr]` marker, then the dropped-output notice naming
-/// the spill files when a stream outgrew memory.
+/// the spill files when a stream outgrew memory. Each stream rides through
+/// the bash tool's own cut rendering ([`bash_output::push_stream`]), so a
+/// delta over the keep cap carries the same truncation note a bash result
+/// does.
 fn delta_text(read: &JobRead) -> String {
-    let mut body = read.stdout.clone();
-    if !read.stderr.is_empty() {
-        let separator = if !body.is_empty() && !body.ends_with('\n') {
-            "\n"
-        } else {
-            ""
-        };
-        body.push_str(separator);
+    let mut body = String::new();
+    bash_output::push_stream(
+        &mut body,
+        &bash_output::Stream {
+            text: &read.stdout,
+            truncated: read.stdout_truncated,
+            spill_path: read.stdout_spill_path.as_deref(),
+        },
+    );
+    if !read.stderr.is_empty() || read.stderr_truncated {
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
         body.push_str("[stderr]\n");
-        body.push_str(&read.stderr);
+        bash_output::push_stream(
+            &mut body,
+            &bash_output::Stream {
+                text: &read.stderr,
+                truncated: read.stderr_truncated,
+                spill_path: read.stderr_spill_path.as_deref(),
+            },
+        );
     }
     if read.lossy {
         let paths = if read.lossy_paths.is_empty() {
@@ -917,10 +972,16 @@ mod tests {
         fn captured(&self, stderr: bool) -> JobCapture {
             let state = self.state.borrow();
             let bytes = if stderr { &state.err } else { &state.out };
+            // The production shape: the last KEEP bytes, `truncated` when
+            // the stream passed KEEP, and a spill file naming the full
+            // stream when it was truncated.
+            let total = bytes.len();
+            let keep_from = total.saturating_sub(dsh_exec::KEEP);
             JobCapture {
-                text: String::from_utf8_lossy(bytes).into_owned(),
-                truncated: false,
-                spill_path: None,
+                text: String::from_utf8_lossy(&bytes[keep_from..]).into_owned(),
+                truncated: total > dsh_exec::KEEP,
+                spill_path: (total > dsh_exec::KEEP)
+                    .then(|| std::env::temp_dir().join(format!("fake-spill-{}", total))),
             }
         }
         fn try_exit(&mut self) -> io::Result<Option<JobExit>> {
@@ -1122,6 +1183,10 @@ mod tests {
         let read = JobRead {
             stdout: "out\n".to_string(),
             stderr: "err\n".to_string(),
+            stdout_truncated: false,
+            stdout_spill_path: None,
+            stderr_truncated: false,
+            stderr_spill_path: None,
             lossy: false,
             lossy_paths: Vec::new(),
             status: JobStatus::Running,
@@ -1138,6 +1203,10 @@ mod tests {
         let read = JobRead {
             stdout: String::new(),
             stderr: String::new(),
+            stdout_truncated: false,
+            stdout_spill_path: None,
+            stderr_truncated: false,
+            stderr_spill_path: None,
             lossy: true,
             lossy_paths: vec!["/tmp/spill-1".to_string()],
             status: JobStatus::Running,
@@ -1166,6 +1235,99 @@ mod tests {
         assert!(!is_error);
         // The job keeps running: the read renders its live status.
         assert_eq!(text, "(no new output)\n[status: running]");
+    }
+
+    // -------------------------------------------------------------------------
+    // The bash cap on a read (2026-12-31: one job_output result put about
+    // 107,000 tokens in the conversation)
+    // -------------------------------------------------------------------------
+
+    /// A job whose output is far over the keep cap: `job_output` answers
+    /// within the bash limit — the last [`dsh_exec::KEEP`] bytes — and names
+    /// the file the full output lives in, with the bash tool's own note.
+    #[test]
+    fn job_output_cuts_a_long_delta_to_the_bash_limit_and_names_the_full_file() {
+        let mut jobs = registry();
+        let (id, state) = start_fake(&mut jobs, "big output");
+        let filler = "x".repeat(dsh_exec::KEEP + 5_000);
+        state.borrow_mut().out = filler.into_bytes();
+        settle_now(&state, 0);
+        let args = format!(r#"{{"job_id":"{id}","wait":true}}"#);
+        let (text, is_error) = job_tool("job_output", &args, &mut jobs);
+        assert!(!is_error);
+        // The answer stays within the bash limit: the kept tail plus the
+        // note plus the status line, and nothing of the dropped head.
+        assert!(
+            text.len() <= dsh_exec::KEEP + 256,
+            "the answer is over the bash limit: {} bytes",
+            text.len()
+        );
+        // The kept tail: the last KEEP bytes, and the note after them.
+        assert!(
+            text.starts_with(&"x".repeat(dsh_exec::KEEP)),
+            "the answer must keep the tail"
+        );
+        assert_eq!(
+            text.as_bytes()[dsh_exec::KEEP],
+            b'\n',
+            "the note starts a line of its own after the tail"
+        );
+        // The note names the file the full output lives in.
+        let spill = std::env::temp_dir().join(format!("fake-spill-{}", dsh_exec::KEEP + 5_000));
+        assert!(
+            text.contains(&format!(
+                "[output truncated; full output: {}]",
+                spill.display()
+            )),
+            "the answer must name the full file: {text}"
+        );
+        assert!(text.ends_with("[status: completed, exit code: 0]"));
+    }
+
+    /// The same cut on the output a wait's expiry promotes into the
+    /// conversation: `promoted_output` is one consuming read, so it answers
+    /// within the bash limit too.
+    #[test]
+    fn the_promoted_output_is_cut_to_the_bash_limit_too() {
+        let mut jobs = registry();
+        let (id, state) = start_fake(&mut jobs, "big output");
+        let filler = "x".repeat(dsh_exec::KEEP + 5_000);
+        state.borrow_mut().out = filler.into_bytes();
+        let output = promoted_output(&mut jobs, &id);
+        assert!(
+            output.len() <= dsh_exec::KEEP + 256,
+            "the promoted output is over the bash limit: {} bytes",
+            output.len()
+        );
+        assert!(
+            output.starts_with(&"x".repeat(dsh_exec::KEEP)),
+            "the promoted output must keep the tail"
+        );
+        let spill = std::env::temp_dir().join(format!("fake-spill-{}", dsh_exec::KEEP + 5_000));
+        assert!(
+            output.contains(&format!(
+                "[output truncated; full output: {}]",
+                spill.display()
+            )),
+            "the promoted output must name the full file: {output}"
+        );
+    }
+
+    /// A delta within the cap rides through untouched: no note, no cut.
+    #[test]
+    fn a_read_within_the_cap_is_untouched() {
+        let mut jobs = registry();
+        let (id, state) = start_fake(&mut jobs, "small output");
+        state.borrow_mut().out = b"hello\n".to_vec();
+        let read = match jobs.read(&id) {
+            Ok(read) => read,
+            Err(_) => panic!("the job exists"),
+        };
+        assert!(!read.stdout_truncated);
+        assert!(read.stdout_spill_path.is_none());
+        assert_eq!(read.stdout, "hello\n");
+        let text = render_job_output(&read);
+        assert!(!text.contains("truncated"), "no cut note: {text}");
     }
 
     // -------------------------------------------------------------------------
