@@ -465,9 +465,11 @@ impl ChatView {
                     });
                 // The turn grant ("Allow for this task"): the third button
                 // sits between Deny and Allow once, and only on a card whose
-                // `canGrantTurn` is true. It answers `allowed-turn`; the
-                // muted line under the buttons says what the grant covers.
-                let grant_button = if info.can_grant_turn {
+                // `canGrantTurn` is true. A card with a warning never offers
+                // it: a driver/kernel command gets one decision at a time.
+                // It answers `allowed-turn`; the muted line under the
+                // buttons says what the grant covers.
+                let grant_button = if info.can_grant_turn && info.warning.is_none() {
                     Some(
                         // The wrapper carries the layout-test probe: the
                         // grant button exists only on coverable cards.
@@ -527,7 +529,7 @@ impl ChatView {
                     None => buttons,
                 };
                 let buttons = buttons.child(allow_button);
-                let grant_note = if info.can_grant_turn {
+                let grant_note = if info.can_grant_turn && info.warning.is_none() {
                     Some(
                         div()
                             .on_prepaint({
@@ -553,6 +555,16 @@ impl ChatView {
                     .child(
                         div()
                             .max_w(px(620.))
+                            // Layout test: the painted bounds of the card —
+                            // the proof the warning line stays inside it.
+                            .on_prepaint({
+                                let probe = self.bounds_probe.clone();
+                                move |bounds, _, _| {
+                                    probe
+                                        .borrow_mut()
+                                        .insert("approval-card".into(), bounds);
+                                }
+                            })
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -588,6 +600,27 @@ impl ChatView {
                                         }
                                     }),
                             )
+                            // The red warning (driver/kernel): one line over
+                            // the command, in the theme's error color, and
+                            // it wraps in a narrow window. The probe is the
+                            // layout test's proof that the line is drawn
+                            // inside the card.
+                            .when_some(info.warning.clone(), |this, warning| {
+                                this.child(
+                                    div()
+                                        .on_prepaint({
+                                            let probe = self.bounds_probe.clone();
+                                            move |bounds, _, _| {
+                                                probe
+                                                    .borrow_mut()
+                                                    .insert("approval-warning".into(), bounds);
+                                            }
+                                        })
+                                        .text_sm()
+                                        .text_color(tokens.colors.destructive_foreground)
+                                        .child(warning),
+                                )
+                            })
                             .child(
                                 // The full command, escaped on the way in:
                                 // no control character can move the cursor

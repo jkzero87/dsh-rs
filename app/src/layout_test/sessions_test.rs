@@ -240,6 +240,58 @@ async fn a_plain_card_keeps_two_buttons_and_no_grant_note(cx: &mut TestAppContex
     );
 }
 
+/// Red warning on the card (driver/kernel task): a request carrying
+/// `warning` draws the line inside the card — the probe lies within the
+/// card's bounds — and never offers "Allow for this task", even when the
+/// rule covers the turn (`canGrantTurn` true).
+#[gpui_kit::test]
+async fn the_warning_card_draws_its_line_inside_and_never_offers_the_grant(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    open_draw_and_check(cx, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.active_state_mut().unwrap().apply(crate::state::AppMsg::ApprovalRequest {
+                id: 7,
+                params: serde_json::json!({
+                    "sessionId": "s1",
+                    "toolName": "bash",
+                    "target": "sudo make -C /lib/modules/build",
+                    "mode": "danger-full-access",
+                    "justification": "warning card layout test",
+                    "rule": "defer.kernel-change",
+                    "canGrantTurn": true,
+                    "warning": "This changes the kernel. The NVIDIA driver must be built again for it.",
+                }),
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+
+    let bounds = capture.borrow();
+    let warning = bounds
+        .get("approval-warning")
+        .cloned()
+        .expect("the warning card has no warning line");
+    assert!(
+        warning.size.width > px(0.) && warning.size.height > px(0.),
+        "the warning line collapsed: {warning:?}"
+    );
+    let card = bounds
+        .get("approval-card")
+        .cloned()
+        .expect("no bounds captured for `approval-card`");
+    assert_bounds_inside("the warning line", warning, card);
+    assert!(
+        bounds.get("approval-grant-button").is_none(),
+        "the warning card offers Allow for this task"
+    );
+}
+
 /// The turn grant's amber line (piece: allow for this task): answering a
 /// coverable card with `allowed-turn` arms it, and the line above the
 /// composer counts the covered calls — each an `approval/decided` with
