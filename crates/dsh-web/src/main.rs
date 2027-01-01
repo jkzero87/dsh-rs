@@ -1,11 +1,15 @@
 //! dsh-web CLI (piece W1 + piece W2):
 //!   `dsh-web fetch URL [--query TEXT]`
-//!   `dsh-web search QUERY [--max N]`  (piece W2: search over the chosen keyless engines)
+//!   `dsh-web search QUERY [--max N] [--zh "中文查询"]`  (piece W2: search over the chosen
+//!   keyless engines; `--zh` runs the English and the Chinese search at the same time and
+//!   prints two lists, titled "English" and "Chinese", each with its own `[web_search]` line)
 //!
 //! stdout: the focused text and the `[web_fetch]` render line (fetch), or numbered results and the
 //! `[web_search]` last line (search): `[web_search] engines used, engines failed and why, time`.
 //! stderr: one clear line on failure. fetch exits: 0 ok, 1 network/HTTP, 2 bad args, 3 body not text.
 //! search exits: 0 ok, 1 every engine failed, 2 bad args, 4 engines answered but found nothing.
+//! With `--zh` the rule covers both runs: 0 when at least one language has results; the
+//! failed language's list is replaced by one line that says why it failed.
 //!
 //! Transport mirrors the local fetch provider (web-fetch-http): http/https only, no credentials,
 //! URL ≤ 2048 chars, same-origin redirects ≤ 5 hops, 20 s total budget across hops (fetch),
@@ -53,7 +57,10 @@ fn run() -> Result<(), Fail> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args)? {
         Command::Fetch { url, query } => fetch_cmd(&url, query),
-        Command::Search { query, max_results, skip } => search_cmd(&query, max_results, skip),
+        Command::Search { query, max_results, skip, zh } => match zh {
+            None => search_cmd(&query, max_results, skip),
+            Some(zh) => search_bilingual(&query, &zh, max_results, skip),
+        },
     }
 }
 
@@ -235,39 +242,52 @@ fn fetch_engine(
     }
 }
 
-/// Run `engines` at the same time; each gets at most SEARCH_TIMEOUT and the 10 s total budget.
-fn run_concurrent(
-    engines: &[Engine],
-    query: &str,
-    session_id: &str,
-    max_results: usize,
-    deadline: Instant,
-) -> Vec<EngineOutcome> {
-    let mut outcomes = Vec::with_capacity(engines.len());
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(engines.len());
-        for &engine in engines {
-            handles.push(s.spawn(move || fetch_engine(engine, query, session_id, max_results, deadline)));
-        }
-        for handle in handles {
-            outcomes.push(handle.join().expect("engine thread"));
-        }
-    });
-    outcomes
+/// One language's search: the engines it asked, the lists that answered, the time.
+struct LangRun {
+    outcomes: Vec<EngineOutcome>,
+    lists: Vec<Vec<WebResult>>,
+    elapsed: Duration,
 }
 
-fn search_cmd(query: &str, max_results: usize, skip: Option<Engine>) -> Result<(), Fail> {
+/// Why a language's search has no list: the reason the single search would end with.
+fn lang_failure(run: &LangRun) -> &'static str {
+    if run.outcomes.iter().any(|o| o.responded) {
+        "engines answered but found nothing"
+    } else {
+        "every engine failed"
+    }
+}
+
+/// One language's search: phase 1 asks the first two engines at the same time, phase 2
+/// walks the rest of the frozen order until two lists answer. `fetch` is the transport
+/// seam: the live search passes [`fetch_engine`], the offline tests pass fake answers.
+fn gather(
+    query: &str,
+    max_results: usize,
+    skip: Option<Engine>,
+    fetch: &(dyn Fn(Engine, &str, &str, usize, Instant) -> EngineOutcome + Sync),
+) -> LangRun {
     let started = Instant::now();
     let deadline = started + TOTAL_TIMEOUT;
     let session_id = session_id();
-    let max_results = max_results.min(MAX_RESULTS_CAP);
+    // A `&str` of the session id: Copy, so the phase-1 closures borrow it instead of moving.
+    let sid: &str = &session_id;
 
     // Phase 1: the first two engines at the same time (keenable, exa), unless skipped.
     let first_two: Vec<Engine> = [Engine::Keenable, Engine::Exa]
         .into_iter()
         .filter(|&e| Some(e) != skip)
         .collect();
-    let mut outcomes = run_concurrent(&first_two, query, &session_id, max_results, deadline);
+    let mut outcomes = Vec::with_capacity(first_two.len());
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(first_two.len());
+        for &engine in &first_two {
+            handles.push(s.spawn(move || fetch(engine, query, sid, max_results, deadline)));
+        }
+        for handle in handles {
+            outcomes.push(handle.join().expect("engine thread"));
+        }
+    });
 
     let mut lists: Vec<Vec<WebResult>> = outcomes
         .iter()
@@ -284,7 +304,7 @@ fn search_cmd(query: &str, max_results: usize, skip: Option<Engine>) -> Result<(
             if Some(engine) == skip {
                 continue;
             }
-            let outcome = fetch_engine(engine, query, &session_id, max_results, deadline);
+            let outcome = fetch(engine, query, sid, max_results, deadline);
             if let Ok(list) = outcome.result.as_ref()
                 && !list.is_empty()
             {
@@ -294,17 +314,27 @@ fn search_cmd(query: &str, max_results: usize, skip: Option<Engine>) -> Result<(
         }
     }
 
-    let elapsed = started.elapsed();
-    if !lists.is_empty() {
-        let merged = merge_results(&lists);
+    LangRun {
+        outcomes,
+        lists,
+        elapsed: started.elapsed(),
+    }
+}
+
+fn search_cmd(query: &str, max_results: usize, skip: Option<Engine>) -> Result<(), Fail> {
+    let max_results = max_results.min(MAX_RESULTS_CAP);
+    let run = gather(query, max_results, skip, &fetch_engine);
+
+    if !run.lists.is_empty() {
+        let merged = merge_results(&run.lists);
         let shown = merged.into_iter().take(max_results).collect::<Vec<_>>();
         print_results(&shown);
-        print_last_line(&outcomes, elapsed);
+        print_last_line(&run.outcomes, run.elapsed);
         return Ok(());
     }
 
-    let any_responded = outcomes.iter().any(|o| o.responded);
-    print_last_line(&outcomes, elapsed);
+    print_last_line(&run.outcomes, run.elapsed);
+    let any_responded = run.outcomes.iter().any(|o| o.responded);
     if any_responded {
         // engines answered (2xx) but found nothing: exit 4
         Err((4, "engines answered but found nothing".to_string()))
@@ -314,18 +344,88 @@ fn search_cmd(query: &str, max_results: usize, skip: Option<Engine>) -> Result<(
     }
 }
 
-fn print_results(shown: &[dsh_web::search::MergedResult]) {
-    for (i, item) in shown.iter().enumerate() {
-        println!("{}. {}", i + 1, item.title.as_deref().unwrap_or("(no title)"));
-        println!("   {}", item.url);
-        if let Some(snippet) = item.snippet.as_deref() {
-            println!("   {}", cap_chars(snippet, 200));
-        }
-        println!();
+/// The two-language search (`--zh`): both searches run at the same time, each with its own
+/// 10 s budget; the two lists print one after the other, titled "English" and "Chinese",
+/// each with its own `[web_search]` line. A language that failed prints its
+/// `[web_search]` line plus one line that says why.
+fn search_bilingual(
+    query_en: &str,
+    query_zh: &str,
+    max_results: usize,
+    skip: Option<Engine>,
+) -> Result<(), Fail> {
+    let max_results = max_results.min(MAX_RESULTS_CAP);
+    let (en, zh) = std::thread::scope(|s| {
+        let en = s.spawn(|| gather(query_en, max_results, skip, &fetch_engine));
+        let zh = s.spawn(|| gather(query_zh, max_results, skip, &fetch_engine));
+        (
+            en.join().expect("english search thread"),
+            zh.join().expect("chinese search thread"),
+        )
+    });
+    print!("{}", render_bilingual(&en, &zh, max_results));
+    if !en.lists.is_empty() || !zh.lists.is_empty() {
+        return Ok(());
+    }
+    let any_responded = en
+        .outcomes
+        .iter()
+        .chain(zh.outcomes.iter())
+        .any(|o| o.responded);
+    if any_responded {
+        // engines answered (2xx) but found nothing, in both languages: exit 4
+        Err((4, "engines answered but found nothing".to_string()))
+    } else {
+        // every engine failed, in both languages: exit 1
+        Err((1, "every engine failed".to_string()))
     }
 }
 
-fn print_last_line(outcomes: &[EngineOutcome], elapsed: Duration) {
+/// The whole stdout of a `--zh` search, as text: the tests check it without a terminal.
+fn render_bilingual(en: &LangRun, zh: &LangRun, max_results: usize) -> String {
+    let mut out = render_lang("English", en, max_results);
+    out.push('\n');
+    out.push_str(&render_lang("Chinese", zh, max_results));
+    out
+}
+
+/// One language's block: its title, its numbered list — or the one line that says why a
+/// failed search has none — and its own `[web_search]` line.
+fn render_lang(title: &str, run: &LangRun, max_results: usize) -> String {
+    let mut out = format!("{title}\n");
+    if run.lists.is_empty() {
+        out.push_str(&format!("{title} search failed: {}\n", lang_failure(run)));
+    } else {
+        let merged = merge_results(&run.lists);
+        let shown = merged.into_iter().take(max_results).collect::<Vec<_>>();
+        out.push_str(&results_text(&shown));
+    }
+    out.push_str(&last_line_text(&run.outcomes, run.elapsed));
+    out
+}
+
+fn results_text(shown: &[dsh_web::search::MergedResult]) -> String {
+    let mut out = String::new();
+    for (i, item) in shown.iter().enumerate() {
+        out.push_str(&format!(
+            "{}. {}\n   {}\n",
+            i + 1,
+            item.title.as_deref().unwrap_or("(no title)"),
+            item.url
+        ));
+        if let Some(snippet) = item.snippet.as_deref() {
+            out.push_str(&format!("   {}\n", cap_chars(snippet, 200)));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn print_results(shown: &[dsh_web::search::MergedResult]) {
+    print!("{}", results_text(shown));
+}
+
+fn last_line_text(outcomes: &[EngineOutcome], elapsed: Duration) -> String {
     let used: Vec<&str> = outcomes
         .iter()
         .filter(|o| o.result.is_ok())
@@ -340,24 +440,28 @@ fn print_last_line(outcomes: &[EngineOutcome], elapsed: Duration) {
             format!("{} ({})", o.engine.id(), reason)
         })
         .collect();
-    println!(
-        "[web_search] engines used: {}; engines failed: {}; time: {:.2}s",
+    format!(
+        "[web_search] engines used: {}; engines failed: {}; time: {:.2}s\n",
         if used.is_empty() { "none".to_string() } else { used.join(", ") },
         if failed.is_empty() { "none".to_string() } else { failed.join(", ") },
         elapsed.as_secs_f64()
-    );
+    )
+}
+
+fn print_last_line(outcomes: &[EngineOutcome], elapsed: Duration) {
+    print!("{}", last_line_text(outcomes, elapsed));
 }
 
 /// A parsed invocation.
 enum Command {
     Fetch { url: String, query: Option<String> },
-    Search { query: String, max_results: usize, skip: Option<Engine> },
+    Search { query: String, max_results: usize, skip: Option<Engine>, zh: Option<String> },
 }
 
-/// `dsh-web fetch URL [--query TEXT]` / `dsh-web search QUERY [--max N]` — anything else is a
-/// usage error (exit 2).
+/// `dsh-web fetch URL [--query TEXT]` / `dsh-web search QUERY [--max N] [--zh "中文查询"]` —
+/// anything else is a usage error (exit 2).
 fn parse_args(args: &[String]) -> Result<Command, Fail> {
-    let usage = "usage: dsh-web fetch URL [--query TEXT] | dsh-web search QUERY [--max N]";
+    let usage = "usage: dsh-web fetch URL [--query TEXT] | dsh-web search QUERY [--max N] [--zh \"中文查询\"]";
     let Some(first) = args.first() else {
         return Err((2, usage.to_string()));
     };
@@ -387,6 +491,7 @@ fn parse_args(args: &[String]) -> Result<Command, Fail> {
             let mut max_results: usize = 8;
             // hidden option: --skip ENGINE — leaves an exhausted engine out of a run
             let mut skip: Option<Engine> = None;
+            let mut zh: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
                 if args[i] == "--max" {
@@ -400,6 +505,12 @@ fn parse_args(args: &[String]) -> Result<Command, Fail> {
                         return Err((2, format!("--max must be between 1 and 20 (got {value})")));
                     }
                     max_results = value;
+                    i += 2;
+                } else if args[i] == "--zh" {
+                    if i + 1 >= args.len() {
+                        return Err((2, "--zh requires a value".to_string()));
+                    }
+                    zh = Some(args[i + 1].clone());
                     i += 2;
                 } else if args[i] == "--skip" {
                     if i + 1 >= args.len() {
@@ -422,7 +533,7 @@ fn parse_args(args: &[String]) -> Result<Command, Fail> {
             let Some(query) = query else {
                 return Err((2, format!("missing query. {usage}")));
             };
-            Ok(Command::Search { query, max_results, skip })
+            Ok(Command::Search { query, max_results, skip, zh })
         }
         _ => Err((2, usage.to_string())),
     }
@@ -569,4 +680,89 @@ fn decode_body(bytes: &[u8], charset: Option<&str>) -> Option<String> {
     let enc = encoding_rs::Encoding::for_label(label.as_bytes())?;
     let (text, _, _) = enc.decode(bytes);
     Some(text.into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok(engine: Engine, results: Vec<WebResult>) -> EngineOutcome {
+        EngineOutcome { engine, result: Ok(results), responded: true }
+    }
+
+    fn bad(engine: Engine, why: &str) -> EngineOutcome {
+        EngineOutcome { engine, result: Err(why.to_string()), responded: false }
+    }
+
+    fn res(title: &str, url: &str) -> WebResult {
+        WebResult { title: Some(title.to_string()), url: url.to_string(), snippet: None }
+    }
+
+    /// Fake engine answers: one language run with one result, one language run with none.
+    fn english_run() -> LangRun {
+        LangRun {
+            outcomes: vec![ok(Engine::Keenable, vec![res("English page", "https://en.example/a")])],
+            lists: vec![vec![res("English page", "https://en.example/a")]],
+            elapsed: Duration::from_secs(1),
+        }
+    }
+
+    fn chinese_run() -> LangRun {
+        LangRun {
+            outcomes: vec![ok(Engine::Exa, vec![res("中文页面", "https://zh.example/b")])],
+            lists: vec![vec![res("中文页面", "https://zh.example/b")]],
+            elapsed: Duration::from_millis(500),
+        }
+    }
+
+    #[test]
+    fn zh_prints_both_lists_with_their_own_web_search_line() {
+        let text = render_bilingual(&english_run(), &chinese_run(), 8);
+        assert_eq!(
+            text,
+            "English\n\
+             1. English page\n\
+             \x20  https://en.example/a\n\
+             \n\
+             [web_search] engines used: keenable; engines failed: none; time: 1.00s\n\
+             \n\
+             Chinese\n\
+             1. 中文页面\n\
+             \x20  https://zh.example/b\n\
+             \n\
+             [web_search] engines used: exa; engines failed: none; time: 0.50s\n"
+        );
+    }
+
+    #[test]
+    fn zh_one_language_failing_still_prints_the_other() {
+        let failed = LangRun {
+            outcomes: vec![bad(Engine::Keenable, "HTTP 503"), bad(Engine::Exa, "HTTP 503")],
+            lists: vec![],
+            elapsed: Duration::from_millis(900),
+        };
+        let text = render_bilingual(&english_run(), &failed, 8);
+        // the English list is still printed, with its own [web_search] line …
+        assert!(
+            text.contains("English\n1. English page\n   https://en.example/a\n\n[web_search] engines used: keenable; engines failed: none; time: 1.00s"),
+            "{text}"
+        );
+        // … and the Chinese failure is said: the line, then the reason.
+        assert!(
+            text.contains("Chinese\nChinese search failed: every engine failed\n[web_search] engines used: none; engines failed: keenable (HTTP 503), exa (HTTP 503); time: 0.90s\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn zh_found_nothing_is_its_own_failure() {
+        let empty = LangRun {
+            outcomes: vec![ok(Engine::Keenable, vec![])],
+            lists: vec![],
+            elapsed: Duration::from_millis(300),
+        };
+        let text = render_bilingual(&english_run(), &empty, 8);
+        assert!(text.contains("Chinese search failed: engines answered but found nothing"), "{text}");
+        assert!(text.contains("English\n1. English page"), "{text}");
+    }
 }
