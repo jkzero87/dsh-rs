@@ -1044,7 +1044,13 @@ pub(crate) fn text_view_style() -> TextViewStyle {
         .code_block(
             StyleRefinement::default()
                 .font_family(theme::MONO)
-                .text_size(px(13.)),
+                .text_size(px(13.))
+                // Code blocks task: the copy button stands in the block's
+                // top-right corner (8 px in, a 20 px chip — the kit's own
+                // corner reserve for a language label). The top padding
+                // keeps the first line clear of it, so a long first line
+                // stays readable.
+                .pt(px(28.)),
         )
         // Juan 2026-12-22: markdown tables rendered on the near-black theme
         // surface. The table frame sits on the card colour and the header row

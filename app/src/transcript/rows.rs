@@ -1,6 +1,23 @@
 //! The transcript's shared row drawing: the reasoning, text and tool rows.
 use super::*;
 
+/// Code blocks task: the copy button of every fenced code block — the kit's
+/// [`Clipboard`] in the block's top-right corner, through the TextView's
+/// `code_block_actions`. The value is the block's exact text: no fences, no
+/// language name, no added final newline; the Clipboard turns into a check
+/// for two seconds after the copy. The id carries the block's span, so two
+/// blocks in one reply keep their own buttons — and their own clipboard.
+/// One shared builder: the main chat and the agents' replies draw their
+/// assistant text through this same row (`render_text_row`), so both get the
+/// button here.
+fn code_block_copy(code: &CodeBlock, _: &mut Window, _: &mut App) -> Clipboard {
+    let id = match code.span.map(|span| span.start) {
+        Some(start) => format!("copy-code-{start}"),
+        None => "copy-code".into(),
+    };
+    Clipboard::new(id).value(code.code())
+}
+
 impl ChatView {
 
     /// Shared row drawing: the main chat and the agent blocks call
@@ -117,6 +134,9 @@ impl ChatView {
                         .selectable(true)
                         .stream_fade(true)
                         .style(text_view_style())
+                        // Code blocks task: the copy button of every fenced
+                        // code block, through the kit's TextView.
+                        .code_block_actions(code_block_copy)
                         // Design task step 3: bullet/number markers get
                         // the dim ink through the kit's list_style (a
                         // kit refinement, not a patch), so lists read

@@ -20,6 +20,8 @@ use gpui::base::ElementExt as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_kit::assets::Assets;
+use gpui_kit::base::text::CodeBlock;
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{

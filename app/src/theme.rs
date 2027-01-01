@@ -567,7 +567,12 @@ pub fn apply_neon_nocturno(cx: &mut App, fonts_registered: bool) {
         theme.colors.secondary = nn_button_secondary();
         theme.colors.secondary_hover = nn_button_secondary_hover();
         theme.colors.secondary_active = nn_button_secondary_hover();
-        theme.colors.secondary_foreground = nn_cyan();
+        // The ghost ink (code blocks task): the ghost variant — the code
+        // block's copy button among them — takes its resting text from this
+        // token and its hover text from `accent_foreground`, brighter than
+        // the dim ink. The kit's own default is a dim neutral; the window's
+        // dim ink keeps every ghost button on the window's secondary ink.
+        theme.colors.secondary_foreground = nn_dim_ink();
         theme.colors.button_secondary = nn_button_secondary();
         theme.colors.button_secondary_hover = nn_button_secondary_hover();
         theme.colors.button_secondary_active = nn_button_secondary_hover();

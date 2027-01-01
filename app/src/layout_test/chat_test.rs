@@ -1443,3 +1443,116 @@ async fn needle_frame_cost(cx: &mut TestAppContext) {
 // The 2026-12-26 lamp repair: the cycle restart, the stale answer and the
 // hung engine.
 // ---------------------------------------------------------------------------
+
+/// Code blocks task: every fenced code block of a reply carries a copy
+/// button; a click on it leaves that block's exact text in the clipboard —
+/// no fences, no language name, no added final newline. Two blocks in one
+/// reply copy their own text.
+#[gpui_kit::test]
+async fn each_code_block_copies_its_own_text(cx: &mut TestAppContext) {
+    let md = "run this:\n\n```txt\nALPHA\n```\n\nthen:\n\n```txt\nBETA\n```\n";
+    // The button's id carries the block's span, which starts at the fence
+    // line; the test knows where the two fences are.
+    let fences: Vec<usize> = md.match_indices("```txt").map(|(i, _)| i).collect();
+    assert_eq!(fences.len(), 2, "the markdown must carry two fences");
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            {
+                let chat = view.active_chat_mut().expect("the session");
+                chat.state.items.push(Item {
+                    kind: ItemKind::AssistantText,
+                    text: md.to_string(),
+                    tool: None,
+                    open: false,
+                    approval: None,
+                    changes: None,
+                    time: None,
+                });
+                let ts =
+                    cx.new(|cx| gpui_kit::component::text::TextViewState::markdown(&md, cx));
+                chat.text_states.insert(0, ts);
+            }
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+
+    // One click per button; the clipboard carries that block's text and
+    // nothing else — the block's content only, no trailing newline.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(format!("copy-code-{}", fences[0]), cx);
+    })
+    .unwrap();
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(
+        copied.as_deref(),
+        Some("ALPHA"),
+        "the first block did not copy its own text"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click(format!("copy-code-{}", fences[1]), cx);
+    })
+    .unwrap();
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(
+        copied.as_deref(),
+        Some("BETA"),
+        "the second block did not copy its own text"
+    );
+}
+
+/// Code blocks task: a multi-line command with quotes, `$` and `\` is
+/// copied byte for byte — the fences, the language name and the newline
+/// before the closing fence are not part of the copy.
+#[gpui_kit::test]
+async fn a_multiline_command_is_copied_byte_for_byte(cx: &mut TestAppContext) {
+    let command = "echo \"cost: \\$5 \\\\ done\"\nawk '{print $1 \"\\t\" $2}' data.tsv";
+    let md = format!("try:\n\n```bash\n{command}\n```\n");
+    let fence_at = md.find("```bash").expect("the fence");
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            {
+                let chat = view.active_chat_mut().expect("the session");
+                chat.state.items.push(Item {
+                    kind: ItemKind::AssistantText,
+                    text: md.clone(),
+                    tool: None,
+                    open: false,
+                    approval: None,
+                    changes: None,
+                    time: None,
+                });
+                let ts =
+                    cx.new(|cx| gpui_kit::component::text::TextViewState::markdown(&md, cx));
+                chat.text_states.insert(0, ts);
+            }
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(format!("copy-code-{fence_at}"), cx);
+    })
+    .unwrap();
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("the copy button left nothing in the clipboard");
+    assert_eq!(
+        copied.as_bytes(),
+        command.as_bytes(),
+        "the command was not copied byte for byte"
+    );
+}
