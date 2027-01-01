@@ -1193,6 +1193,165 @@ async fn start_rust_layout_runs_no_script_while_a_session_runs(cx: &mut TestAppC
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The model change (Juan 2027-01-01 task): `mount_model` stops what is
+/// mounted, writes the model file — `model_list::choose`, the step between
+/// the stop and the start — then starts. The fake rust script reads the
+/// model file at its start, so its order line carries the content the file
+/// held when the start ran: the order is stop, model file written, start.
+#[gpui_kit::test]
+async fn mount_model_stops_then_writes_the_model_file_then_starts(cx: &mut TestAppContext) {
+    let _lock = AgentsHomeLock::acquire();
+    let (dir, order) = fake_engine_folder("mount-order");
+    let _home = crate::model_control::HomeOverride::set(&dir);
+    // The rust script also reads the model file when it starts.
+    let model = dir.join(".config/dsh-rs/model");
+    std::fs::write(
+        dir.join("tools/manifiestate_rust"),
+        format!(
+            "#!/bin/sh\necho \"rust GPU=${{ENGINE_GPU}} FOLLOW=${{ENGINE_FOLLOW}}\" >> {}\necho \"model=$(cat {} 2>/dev/null)\" >> {}\necho \"Qwen4 ready on :8094 (pid 1)\"\nsleep 30\n",
+            order.display(),
+            model.display(),
+            order.display()
+        ),
+    )
+    .expect("the fake rust script is rewritten");
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+    let chosen = dir.join("models/Swift-35B.gguf");
+    cx.update(|app| {
+        view.update(app, |v, cx| v.mount_model(chosen.clone(), cx));
+    });
+    pump_view_until(cx, &view, "the model change", |v| {
+        let _ = v;
+        std::fs::read_to_string(&order).is_ok_and(|f| f.lines().count() >= 3)
+    });
+    let lines: Vec<String> = std::fs::read_to_string(&order)
+        .expect("the order file")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "chao".to_string(),
+            "rust GPU=both FOLLOW=0".to_string(),
+            format!("model={}", chosen.display()),
+        ],
+        "the change must stop, write the model file, then start"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The model change (Juan 2027-01-01 task): a start that fails puts the
+/// old content back — the model file holds what it held before the change
+/// — and the error shows as a failed start does today.
+#[gpui_kit::test]
+async fn a_failed_model_start_puts_the_old_content_back(cx: &mut TestAppContext) {
+    let _lock = AgentsHomeLock::acquire();
+    let (dir, order) = fake_engine_folder("mount-fail");
+    let _home = crate::model_control::HomeOverride::set(&dir);
+    // The rust script fails with a line: the start fails.
+    std::fs::write(
+        dir.join("tools/manifiestate_rust"),
+        format!(
+            "#!/bin/sh\necho fail >> {}\necho \"port 8094 is already in use\"\nexit 1\n",
+            order.display()
+        ),
+    )
+    .expect("the fake rust script is rewritten");
+    // The old model file: the content the change must put back.
+    std::fs::create_dir_all(dir.join(".config/dsh-rs")).expect("the config folder");
+    let model = dir.join(".config/dsh-rs/model");
+    std::fs::write(&model, "old-model\n").expect("the old model file");
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.mount_model(dir.join("models/Swift-35B.gguf"), cx)
+        });
+    });
+    pump_view_until(cx, &view, "the failed model change", |v| {
+        matches!(v.model_action, Some(ModelAction::Failed { .. }))
+    });
+    let failure = cx.update(|app| {
+        view.update(app, |v, _| match &v.model_action {
+            Some(ModelAction::Failed { kind, error, .. }) => Some((*kind, error.clone())),
+            _ => None,
+        })
+    });
+    assert_eq!(
+        failure,
+        Some((FailedKind::Start, "port 8094 is already in use".to_string())),
+        "the failed start keeps its error as today"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&model).expect("the model file"),
+        "old-model\n",
+        "the failed start must put the old content back"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The model change (Juan 2027-01-01 task), the guards of
+/// `start_rust_layout`: while a session runs, `mount_model` does nothing —
+/// the model file keeps its content and no script runs.
+#[gpui_kit::test]
+async fn mount_model_writes_nothing_while_a_session_runs(cx: &mut TestAppContext) {
+    let _lock = AgentsHomeLock::acquire();
+    let (dir, order) = fake_engine_folder("mount-guard");
+    let _home = crate::model_control::HomeOverride::set(&dir);
+    // The old model file: the guard must leave it as it is.
+    std::fs::create_dir_all(dir.join(".config/dsh-rs")).expect("the config folder");
+    let model = dir.join(".config/dsh-rs/model");
+    std::fs::write(&model, "old-model\n").expect("the old model file");
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            if let Some(chat) = v.active_chat_mut() {
+                chat.running = true;
+            }
+            v.mount_model(dir.join("models/Swift-35B.gguf"), cx);
+        })
+    });
+    let (action, ran, written) = cx.update(|app| {
+        view.update(app, |v, _| {
+            (
+                v.model_action.is_some(),
+                order.exists(),
+                std::fs::read_to_string(&model)
+                    .map(|text| text != "old-model\n")
+                    .unwrap_or(false),
+            )
+        })
+    });
+    assert!(
+        !action,
+        "mount_model started an action while a session runs"
+    );
+    assert!(
+        !ran,
+        "mount_model ran a script while a session runs"
+    );
+    assert!(
+        !written,
+        "mount_model wrote the model file while a session runs"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The 2026-12-30 task: the join on the wide dock's task line — while a
 /// join runs, the line reads "joining" (the amber of "asks you") and the
 /// time since the join started at the left, the joined count at the

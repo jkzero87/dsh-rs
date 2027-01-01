@@ -194,17 +194,74 @@ impl ChatView {
     /// The agents change, as one action (Juan 2026-12-29): stop what is
     /// mounted, then start the layout of `agents`. A stop that fails never
     /// starts; a start that fails keeps its error as today and nothing
-    /// retries. When the change ends — success or failure — the model
-    /// state and `separate` are read at once, so the title bar and the
-    /// switch do not wait for the next read, and the number follows what
-    /// is mounted.
+    /// retries. The change itself — the stop, the start, the reads and the
+    /// number — is shared with [`ChatView::mount_model`] through
+    /// [`ChatView::stop_then_start`]; the agents change has no middle
+    /// step and nothing to put back.
     pub(super) fn remount_agents(&mut self, agents: u8, cx: &mut Context<Self>) {
         if action_under_way(&self.model_action) {
             return;
         }
+        let (script, env, ready) = agents_layout(agents);
+        self.stop_then_start(script, env, ready, || Ok(None), |_| {}, cx);
+    }
+
+    /// The model change (Juan 2027-01-01 task): mount the model `path`.
+    /// The guards of `start_rust_layout`: nothing while an action is under
+    /// way, and nothing while a session runs or waits for an approval.
+    /// Then the change of `remount_agents` with the number shown — stop,
+    /// then start — with one step between the two: [`model_list::choose`]
+    /// writes the model file and hands back its old content. The stop that
+    /// fails never touches the model file; the choose that fails never
+    /// starts and keeps its error as a start's does; the start that fails
+    /// puts the old content back ([`model_list::put_back`]) and keeps its
+    /// error as today.
+    pub(super) fn mount_model(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if action_under_way(&self.model_action) {
+            return;
+        }
+        if self
+            .sessions
+            .values()
+            .any(|chat| chat.running || chat.state.waiting_for_approval())
+        {
+            return;
+        }
+        let (script, env, ready) = agents_layout(self.agents);
+        self.stop_then_start(
+            script,
+            env,
+            ready,
+            move || model_list::choose(&path),
+            |old| {
+                let _ = model_list::put_back(old);
+            },
+            cx,
+        );
+    }
+
+    /// The stop-then-start change as one action — the agents change and
+    /// the model change share it. Stop what is mounted (`chao`); a stop
+    /// that fails never starts. Then `middle` — the model change writes
+    /// the model file there, the agents change does nothing — and a middle
+    /// that fails never starts, its error showing as a start's does. Then
+    /// the start of the layout; a start that fails runs `on_start_fail`
+    /// (the model change puts the old content back, the agents change has
+    /// nothing to do) and keeps its error as today. When the change ends —
+    /// success or failure — the model state and `separate` are read at
+    /// once, so the title bar and the switch do not wait for the next
+    /// read, and the number follows what is mounted.
+    fn stop_then_start(
+        &mut self,
+        script: PathBuf,
+        env: Vec<(&'static str, &'static str)>,
+        ready: model_control::Ready,
+        middle: impl FnOnce() -> Result<Option<String>, String> + Send + 'static,
+        on_start_fail: impl FnOnce(Option<String>) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let stop = model_control::chao_script();
         let log = model_control::start_log();
-        let (script, env, ready) = agents_layout(agents);
         self.model_action = Some(ModelAction::Stopping);
         cx.notify();
         cx.spawn(async move |this, cx: &mut AsyncApp| {
@@ -213,30 +270,45 @@ impl ChatView {
                 .spawn(async move { model_control::stop(&stop) })
                 .await;
             let result = match stop_result {
-                Ok(()) => {
-                    // The start phase: the seconds tick as a start's do.
-                    let _ = this.update(cx, |view, cx| {
-                        view.model_action = Some(ModelAction::Starting(
-                            model_control::Engine::Rust,
-                            Instant::now(),
-                        ));
-                        view.ensure_model_tick(cx);
-                        cx.notify();
-                    });
-                    cx.background_executor()
-                        .spawn(async move {
-                            model_control::start(
-                                &script,
-                                &log,
-                                model_control::START_LIMIT,
-                                &env,
-                                ready,
-                            )
-                        })
-                        .await
-                        .map_err(|error| (FailedKind::Start, error))
-                }
-                // The stop failed: do not start.
+                Ok(()) => match middle() {
+                    Ok(old) => {
+                        // The start phase: the seconds tick as a start's do.
+                        let _ = this.update(cx, |view, cx| {
+                            view.model_action = Some(ModelAction::Starting(
+                                model_control::Engine::Rust,
+                                Instant::now(),
+                            ));
+                            view.ensure_model_tick(cx);
+                            cx.notify();
+                        });
+                        match cx
+                            .background_executor()
+                            .spawn(async move {
+                                model_control::start(
+                                    &script,
+                                    &log,
+                                    model_control::START_LIMIT,
+                                    &env,
+                                    ready,
+                                )
+                            })
+                            .await
+                        {
+                            Ok(()) => Ok(()),
+                            Err(error) => {
+                                // The start failed: the middle's old
+                                // content goes back and the error keeps
+                                // its kind, as today.
+                                on_start_fail(old);
+                                Err((FailedKind::Start, error))
+                            }
+                        }
+                    }
+                    // The middle failed: do not start; the error shows
+                    // as a start's does.
+                    Err(error) => Err((FailedKind::Start, error)),
+                },
+                // The stop failed: do not start, the middle never runs.
                 Err(error) => Err((FailedKind::Stop, error)),
             };
             // When the change ends: the model state and `separate` are
