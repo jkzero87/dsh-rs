@@ -14,11 +14,13 @@
 //! again, and the checks decide. The second time for the same task, the run
 //! stops. When update gives on_top false, the run stops: it needs a person.
 //!
-//! The join thread takes [`Board::next_joins`] and turns its entries into
-//! commits (count, open, tip). A join that could start now waits while both
-//! agents have work ([`Board::join_waits`]); when both lines have a start,
-//! the join takes the longest start of both as two parts and a line whose
-//! agent is busy is left out, and the other line joins alone. Done joins the
+//! The join thread takes the parts of [`join_parts`] — the longest start of
+//! every line whose agent is not busy, the lower first id first — and turns
+//! their entries into commits (count, open, tip). A join that could start
+//! now waits while both agents have work ([`Board::join_waits`]); a line
+//! whose agent is busy is left out and the other line joins alone, and when
+//! no line has a start the two parts that prove each other join only when
+//! neither agent is busy. Done joins the
 //! tasks and takes their entries off the line; Conflict or Red fail the join
 //! and the files or the tail become the report for the fix of the last task
 //! of that join — unless the join is a group with more than one line entry
@@ -523,9 +525,7 @@ fn yields_write(agent: Agent, st: &Shared) -> bool {
 fn held_wait(agent: Agent, st: &Shared) -> bool {
     st.writing[agent.index()]
         && st.held[agent.index()] != 0
-        && st
-            .board
-            .next_joins()
+        && join_parts(st)
             .map(|ps| {
                 ps.len() == 1 && ps[0].agent == agent && ps[0].count <= st.held[agent.index()]
             })
@@ -1070,17 +1070,54 @@ fn longest_start_of(board: &Board, agent: Agent) -> usize {
         .unwrap_or(0)
 }
 
+/// The parts the join thread takes now, from the Shared state: the longest
+/// start of every line whose agent is not busy, the part whose first id is
+/// lower first. When no line at all has a start, the two parts that prove
+/// each other, as [`Board::next_joins`] gives them, only when neither agent
+/// is busy. None when no join can start now. The join thread and all its
+/// waits use this one function, so a wait never ends and starts again at
+/// once on a different answer.
+fn join_parts(st: &Shared) -> Option<Vec<Join>> {
+    let mut parts: Vec<Join> = Vec::new();
+    for agent in [Agent::A, Agent::B] {
+        if st.busy[agent.index()] {
+            continue;
+        }
+        let k = longest_start_of(&st.board, agent);
+        if k > 0 {
+            parts.push(Join { agent, count: k });
+        }
+    }
+    if !parts.is_empty() {
+        if parts.len() == 2
+            && st.board.line(parts[0].agent)[0] > st.board.line(parts[1].agent)[0]
+        {
+            parts.swap(0, 1);
+        }
+        return Some(parts);
+    }
+    if st.busy[0] || st.busy[1] {
+        return None;
+    }
+    st.board.next_joins()
+}
+
 /// True when the join is a group: more than one line entry in it.
 fn is_group(joins: &[Join]) -> bool {
     joins.iter().map(|j| j.count).sum::<usize>() > 1
 }
 
 /// True when a shorter start of a single line exists in the group: a part of
-/// the join with more than one entry has a valid shorter start.
+/// the join with more than one entry has a valid shorter start. With two
+/// parts the whole start of one line is already a smaller join than the
+/// group, so 1..=count; with one part only a shorter one is, 1..count. Two
+/// parts that prove each other have no valid start alone, so they still fail
+/// as today, without a loop.
 fn shorter_start(st: &Shared, joins: &[Join]) -> bool {
-    joins
-        .iter()
-        .any(|j| (1..j.count).any(|k| start_ok(&st.board, j.agent, k)))
+    joins.iter().any(|j| {
+        let end = if joins.len() == 2 { j.count } else { j.count.saturating_sub(1) };
+        (1..=end).any(|k| start_ok(&st.board, j.agent, k))
+    })
 }
 
 /// The next smaller join of the group retry: the shortest valid start of the
@@ -1188,7 +1225,7 @@ fn join_thread<E>(
                 if st.over() {
                     return;
                 }
-                match st.board.next_joins() {
+                match join_parts(&st) {
                     // A join that could start now waits while both agents
                     // have work; it runs as soon as one agent is idle or
                     // another piece needs it.
@@ -1196,64 +1233,14 @@ fn join_thread<E>(
                         st = cv
                             .wait_while(st, |st| {
                                 st.stop.is_none()
-                                    && st.board.next_joins().is_some()
+                                    && join_parts(st).is_some()
                                     && st.board.join_waits()
                             })
                             .expect("a thread panicked while holding the lock");
                     }
-                    // A line whose agent is busy is left out, and the other
-                    // line joins alone: wait while every part's agent is
-                    // busy on its line.
-                    Some(parts) if parts.iter().all(|j| st.busy[j.agent.index()]) => {
-                        st = cv
-                            .wait_while(st, |st| {
-                                st.stop.is_none()
-                                    && !st.over()
-                                    && st
-                                        .board
-                                        .next_joins()
-                                        .map(|ps| {
-                                            ps.iter().all(|j| st.busy[j.agent.index()])
-                                        })
-                                        .unwrap_or(false)
-                            })
-                            .expect("a thread panicked while holding the lock");
-                    }
+                    // A line whose agent is busy is left out by join_parts,
+                    // and the other line joins alone.
                     Some(parts) => {
-                        // A line whose agent is busy is left out, and the
-                        // other line joins alone.
-                        let parts: Vec<Join> = parts
-                            .into_iter()
-                            .filter(|j| !st.busy[j.agent.index()])
-                            .collect();
-                        // When both lines have a start, the join takes the
-                        // longest start of both as two parts, the part whose
-                        // first id is lower first.
-                        let parts = if parts.len() == 1 {
-                            let other = parts[0].agent.other();
-                            if st.busy[other.index()] {
-                                parts
-                            } else {
-                                let ko = longest_start_of(&st.board, other);
-                                if ko == 0 {
-                                    parts
-                                } else {
-                                    let o = Join {
-                                        agent: other,
-                                        count: ko,
-                                    };
-                                    let mut both = vec![parts[0], o];
-                                    if st.board.line(both[0].agent)[0]
-                                        > st.board.line(both[1].agent)[0]
-                                    {
-                                        both.swap(0, 1);
-                                    }
-                                    both
-                                }
-                            }
-                        } else {
-                            parts
-                        };
                         // A join of one part whose count was held while its
                         // agent wrote: the join waits while the agent writes
                         // and its next join carries no more entries than the
@@ -1264,9 +1251,7 @@ fn join_thread<E>(
                             st = cv
                                 .wait_while(st, |st| {
                                     st.stop.is_none()
-                                        && st
-                                            .board
-                                            .next_joins()
+                                        && join_parts(st)
                                             .map(|ps| {
                                                 ps.len() == 1 && held_wait(ps[0].agent, st)
                                             })
@@ -1307,7 +1292,7 @@ fn join_thread<E>(
                             .wait_while(st, |st| {
                                 st.stop.is_none()
                                     && !st.over()
-                                    && st.board.next_joins().is_none()
+                                    && join_parts(st).is_none()
                             })
                             .expect("a thread panicked while holding the lock");
                     }

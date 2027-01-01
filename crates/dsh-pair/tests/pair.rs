@@ -3,7 +3,7 @@
 //! fault, a check that fails once, and a worker that fails twice.
 
 use dsh_pair::hands::{Check, Hands};
-use dsh_pair::pair::{Event, What, Worker, run};
+use dsh_pair::pair::{Event, Summary, What, Worker, run};
 use dsh_pair::{Agent, Board, State, Task};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -1946,18 +1946,18 @@ impl Worker for NoShorter {
 }
 
 #[test]
-fn a_group_without_a_shorter_start_fails_as_today_without_a_loop() {
+fn a_group_of_one_piece_per_line_is_tried_apart_and_gives_one_fix_without_a_loop() {
     let t = Temp::new("no-shorter");
     let (_main_repo, hands) = setup(&t);
     let mut board = Board::new();
     // Task 0 is written by B and task 1 by A: the group is one piece per
-    // line, so no single line has a shorter start. The decoy task 2 is a
-    // reviewed piece of B, written after the write of task 1, so it is
-    // ToReview and adds no start to B's line. The write of task 1 leaves a
-    // marker the check rejects: the group ends Red and, no shorter start
-    // existing, the failure goes to the last task of the group as today —
-    // one fix runs, the group joins again, and the run ends without a loop
-    // of smaller joins.
+    // line. Under the rule a two-part group has a smaller join whenever a
+    // part has a valid start of 1..=count, and a single ToJoin piece is such
+    // a start, so the group is tried apart: task 0 joins alone, then task 1 —
+    // whose write left a marker the check rejects — ends Red alone and takes
+    // the failure. The decoy task 2 is a reviewed piece of B, written after
+    // the write of task 1, so it is ToReview and adds no start. One fix runs
+    // and the run ends without a loop of smaller joins.
     board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
     board.add("two", vec!["two.txt".into()], vec![], false).unwrap();
     board.add("three", vec!["three.txt".into()], vec![], true).unwrap();
@@ -1993,9 +1993,362 @@ fn a_group_without_a_shorter_start_fails_as_today_without_a_loop() {
     assert_eq!(summary.board.state(2), State::Joined, "task 2");
     assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
     assert!(summary.set_aside.is_empty(), "set_aside: {:?}", summary.set_aside);
-    // The group failed Red and no single line had a shorter start, so the
-    // failure went to one task as today: one fix ran, and the run ended
-    // without a loop of smaller joins.
+    // The group was tried apart: task 0 joined alone and task 1 took the
+    // failure, so one fix ran and the run ended without a loop.
     assert_eq!(summary.fixes, 1, "fixes: {}", summary.fixes);
     assert_eq!(*worker.fixed.lock().unwrap(), vec![1], "fixes ran for: {:?}", worker.fixed);
+}
+
+// The two faults of the review of eab9317: a group of one piece from each
+// agent must be tried apart before any piece goes to a fix, and a busy line
+// must not block the other line from joining alone.
+
+/// The worker of the one-piece-each tests: the write of task 1 waits for the
+/// end of the write of task 0, and the decoy write of task 2 waits for the
+/// end of the write of task 1, so the pieces of tasks 0 and 1 are on their
+/// lines when the group join runs. The write of task `bad` leaves a marker
+/// the check rejects; the fix removes the marker, so the piece that takes the
+/// failure joins again. The fixed ids and the reports are recorded.
+struct OneEach {
+    g0: Arc<EventGate>,
+    g1: Arc<EventGate>,
+    bad: usize,
+    fixed: Mutex<Vec<usize>>,
+    reports: Mutex<Vec<String>>,
+}
+
+impl Worker for OneEach {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        if task.id == 1 && !self.g0.wait(Duration::from_secs(20)) {
+            return Err("the write of task 0 did not end in time".into());
+        }
+        if task.id == 2 && !self.g1.wait(Duration::from_secs(20)) {
+            return Err("the write of task 1 did not end in time".into());
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        if task.id == self.bad {
+            append(copy, "fail.marker", "x\n");
+        }
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, agent: Agent, copy: &Path, task: &Task, report: &str) -> Result<String, String> {
+        self.fixed.lock().unwrap().push(task.id);
+        self.reports.lock().unwrap().push(report.to_string());
+        // The fix removes the marker, so the join passes the second time.
+        let marker = copy.join("fail.marker");
+        if marker.exists() {
+            std::fs::remove_file(&marker).unwrap();
+            git(copy, &["add", "-A"]);
+            git(copy, &["commit", "-qm", "remove marker"]);
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} fixed by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+}
+
+/// Runs the one-piece-each group with the given bad task and checks that the
+/// good piece reaches main and only the bad one goes to a fix.
+fn one_each(bad: usize) -> (Summary, Vec<usize>, Vec<String>) {
+    let t = Temp::new(&format!("one-each-{bad}"));
+    let (main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    // One piece per agent: the pieces of tasks 0 and 1 are the group of the
+    // join. The decoy task 2 is a reviewed piece of B, written after the
+    // write of task 1, so it keeps B busy while the two pieces are written
+    // and adds no start of its own before the group runs.
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["two.txt".into()], vec![], false).unwrap();
+    board.add("three", vec!["three.txt".into()], vec![], true).unwrap();
+    let g0 = Arc::new(EventGate::new(What::Write, 0, 1, false));
+    let g1 = Arc::new(EventGate::new(What::Write, 1, 1, false));
+    let worker = OneEach {
+        g0: Arc::clone(&g0),
+        g1: Arc::clone(&g1),
+        bad,
+        fixed: Mutex::new(Vec::new()),
+        reports: Mutex::new(Vec::new()),
+    };
+    let g0_sink = g0.sink();
+    let g1_sink = g1.sink();
+    let check = Check {
+        dir: ".".into(),
+        args: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "if [ -f fail.marker ]; then echo marker present >&2; exit 1; else exit 0; fi"
+                .into(),
+        ],
+        paths: vec![],
+    };
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        std::slice::from_ref(&check),
+        Duration::from_secs(60),
+        move |e: &Event| {
+            g0_sink(e);
+            g1_sink(e)
+        },
+    )
+    .unwrap();
+    let fixed = worker.fixed.lock().unwrap().clone();
+    let reports = worker.reports.lock().unwrap().clone();
+    // The good piece reaches main whatever the bad one does.
+    assert!(
+        read(&main_repo.join(if bad == 0 { "two.txt" } else { "one.txt" })).contains("written"),
+        "the good piece did not reach main"
+    );
+    (summary, fixed, reports)
+}
+
+#[test]
+fn two_pieces_one_from_each_agent_the_lower_id_bad_only_the_bad_one_is_fixed() {
+    let (summary, fixed, reports) = one_each(0);
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    assert_eq!(summary.board.state(1), State::Joined, "task 1");
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    assert_eq!(summary.fixes, 1, "fixes: {}", summary.fixes);
+    // Only the bad piece (the lower id) went to a fix, with the report.
+    assert_eq!(fixed, vec![0], "fixes ran for: {fixed:?}");
+    assert_eq!(reports.len(), 1, "fix calls: {reports:?}");
+    assert!(reports[0].contains("marker present"), "report was: {}", reports[0]);
+}
+
+#[test]
+fn two_pieces_one_from_each_agent_the_higher_id_bad_only_the_bad_one_is_fixed() {
+    let (summary, fixed, reports) = one_each(1);
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    assert_eq!(summary.board.state(1), State::Joined, "task 1");
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    assert_eq!(summary.fixes, 1, "fixes: {}", summary.fixes);
+    // Only the bad piece (the higher id) went to a fix, with the report.
+    assert_eq!(fixed, vec![1], "fixes ran for: {fixed:?}");
+    assert_eq!(reports.len(), 1, "fix calls: {reports:?}");
+    assert!(reports[0].contains("marker present"), "report was: {}", reports[0]);
+}
+
+/// The worker of the proves-pair test: the write of task 0 leaves a marker
+/// the check rejects, and the fix removes the marker so the piece that takes
+/// the failure joins again. The fixed ids are recorded.
+struct ProvesPair {
+    fixed: Mutex<Vec<usize>>,
+}
+
+impl Worker for ProvesPair {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        if task.id == 0 {
+            append(copy, "fail.marker", "x\n");
+        }
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, agent: Agent, copy: &Path, task: &Task, _report: &str) -> Result<String, String> {
+        self.fixed.lock().unwrap().push(task.id);
+        // The fix removes the marker, so the join passes the second time.
+        let marker = copy.join("fail.marker");
+        if marker.exists() {
+            std::fs::remove_file(&marker).unwrap();
+            git(copy, &["add", "-A"]);
+            git(copy, &["commit", "-qm", "remove marker"]);
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} fixed by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn a_proves_chain_failure_gives_one_fix_without_a_loop() {
+    let t = Temp::new("proves-pair");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    // A proves chain: task 1 proves task 0, task 2 proves task 1. The write
+    // of task 0 leaves a marker the check rejects. B takes task 0 first and
+    // A takes tasks 1 and 2, so B's line is [0] and A's is [1, 2]; task 0
+    // joins alone and ends Red, and — the chain having no shorter single-line
+    // start that is valid on its own — the failure goes to one task as today:
+    // one fix, no loop of smaller joins. The chain then joins with task 0
+    // Joined.
+    board.add("code", vec!["one.txt".into()], vec![], false).unwrap();
+    board.add("tests", vec!["two.txt".into()], vec![], false).unwrap();
+    board.add("more tests", vec!["three.txt".into()], vec![], false).unwrap();
+    board.set_proves(1, 0).unwrap();
+    board.set_proves(2, 1).unwrap();
+    let worker = ProvesPair {
+        fixed: Mutex::new(Vec::new()),
+    };
+    let check = Check {
+        dir: ".".into(),
+        args: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "if [ -f fail.marker ]; then echo marker present >&2; exit 1; else exit 0; fi"
+                .into(),
+        ],
+        paths: vec![],
+    };
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        std::slice::from_ref(&check),
+        Duration::from_secs(60),
+        |_| {},
+    )
+    .unwrap();
+    for id in 0..3 {
+        assert_eq!(summary.board.state(id), State::Joined, "task {id}");
+    }
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    assert!(summary.set_aside.is_empty(), "set_aside: {:?}", summary.set_aside);
+    // One failure went to one task, and the run ended without a loop.
+    assert_eq!(summary.fixes, 1, "fixes: {}", summary.fixes);
+    assert_eq!(*worker.fixed.lock().unwrap(), vec![0], "fixes ran for: {:?}", worker.fixed);
+}
+
+/// The worker of the busy-line test: task 1 is a reviewed piece — A's write
+/// of it waits for B's write of task 0 to end, and B's write of task 2 waits
+/// for the join of task 0 to end, so task 0 joins first and task 2 is the
+/// piece on B's line. The review of task 1 is clean — the older ToJoin piece
+/// on A's line — and the review of task 3 finds a fault, so A is in its fix
+/// step with task 1, the lower first id, on its line, and B's piece of task 2
+/// joins before A's fix ends.
+struct BusyLine {
+    write0_end: Arc<EventGate>,
+    join0_end: Arc<EventGate>,
+    join2_end: Arc<EventGate>,
+}
+
+impl Worker for BusyLine {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        if task.id == 1 && !self.write0_end.wait(Duration::from_secs(20)) {
+            return Err("the write of task 0 did not end in time".into());
+        }
+        if task.id == 2 && !self.join0_end.wait(Duration::from_secs(20)) {
+            return Err("the join of task 0 did not end in time".into());
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        match task.id {
+            1 => Ok(None),
+            3 => Ok(Some("fault: the fix step must wait".into())),
+            _ => Ok(None),
+        }
+    }
+
+    fn fix(&self, _agent: Agent, copy: &Path, task: &Task, _report: &str) -> Result<String, String> {
+        if task.id == 3 && !self.join2_end.wait(Duration::from_secs(20)) {
+            return Err("the join of task 2 did not end in time".into());
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} fixed\n", task.id),
+        );
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn a_busy_agent_older_piece_does_not_block_the_other_line_s_piece_from_joining() {
+    let t = Temp::new("busy-line");
+    let (main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    // Four tasks. B takes task 0 first (A yields the write); A's write of
+    // task 1 (a reviewed piece) waits for B's write of task 0 to end, and B's
+    // write of task 2 waits for the join of task 0 to end, so task 0 joins
+    // first. B reviews task 1 clean — the older ToJoin piece on A's line —
+    // and reviews task 3 with a fault, so A is in its fix step (gated on the
+    // join of task 2) with task 1 on its line, while B is idle with its
+    // ToJoin piece of task 2. B's piece joins before A's fix ends.
+    board.add("one", vec!["a.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["b.txt".into()], vec![], true).unwrap();
+    board.add("three", vec!["c.txt".into()], vec![], false).unwrap();
+    board.add("four", vec!["b.txt".into()], vec![], true).unwrap();
+    let write0_end = Arc::new(EventGate::new(What::Write, 0, 1, false));
+    let join0_end = Arc::new(EventGate::new(What::Join, 0, 1, false));
+    let join2_end = Arc::new(EventGate::new(What::Join, 2, 1, false));
+    let worker = BusyLine {
+        write0_end: Arc::clone(&write0_end),
+        join0_end: Arc::clone(&join0_end),
+        join2_end: Arc::clone(&join2_end),
+    };
+    let write0_sink = write0_end.sink();
+    let join0_sink = join0_end.sink();
+    let join2_sink = join2_end.sink();
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        &[],
+        Duration::from_secs(60),
+        move |e: &Event| {
+            write0_sink(e);
+            join0_sink(e);
+            join2_sink(e)
+        },
+    )
+    .unwrap();
+    for id in 0..4 {
+        assert_eq!(summary.board.state(id), State::Joined, "task {id}");
+    }
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    // B's piece of task 2 joined while A was in its fix step: A's fix ended
+    // only after the join of task 2, which the gate proves, and A's older
+    // piece of task 1 was on its line the whole time.
+    assert!(read(&main_repo.join("a.txt")).contains("0 written"));
+    assert!(read(&main_repo.join("b.txt")).contains("1 written"));
+    assert!(read(&main_repo.join("c.txt")).contains("2 written"));
+    assert!(read(&main_repo.join("b.txt")).contains("fixed"));
 }
