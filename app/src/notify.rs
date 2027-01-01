@@ -22,8 +22,9 @@
 //! Text rule: a notification carries only the session title, the elapsed
 //! time, the cause kind and the approved command — never reasoning, never
 //! file contents. An approval carries the request's `target` (the exact
-//! command for bash, the resolved path for edit/write), never the call's
-//! arguments: a write's content must not ride a notification.
+//! command for bash, the resolved path for edit/write) and, when the
+//! request carries one, its `warning` — never the call's arguments: a
+//! write's content must not ride a notification.
 
 use std::process::Command;
 use std::time::Duration;
@@ -227,6 +228,10 @@ pub fn auto_continue_event(env: &Value) -> Option<NotifyEvent> {
 /// whitespace collapsed so a multi-line command reads as one line. When
 /// the request carries no target, the tool name stands in. Never the
 /// call's arguments: a write's content must not ride a notification.
+///
+/// The driver/kernel task: when the request carries a `warning`, it goes
+/// first, then " — ", then the text above; an absent or empty warning
+/// reads as none and the text stays as it is.
 pub fn approval_command(params: &Value) -> String {
     let target = params
         .get("target")
@@ -240,7 +245,20 @@ pub fn approval_command(params: &Value) -> String {
     } else {
         target
     };
-    one_line(base)
+    let base = one_line(base);
+    let warning = one_line(
+        params
+            .get("warning")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    if warning.is_empty() {
+        return base;
+    }
+    if base.is_empty() {
+        return warning;
+    }
+    format!("{warning} — {base}")
 }
 
 /// Runs of whitespace become a single space; the result is trimmed.
@@ -742,6 +760,36 @@ mod tests {
         assert_eq!(approval_command(&no_target), "edit");
         let nothing = json!({});
         assert_eq!(approval_command(&nothing), "");
+    }
+
+    /// The driver/kernel warning goes first, then " — ", then the text;
+    /// an absent or empty warning reads as none and the text stays as it
+    /// is. A warning with no text at all stands alone.
+    #[test]
+    fn approval_command_puts_the_warning_first() {
+        let params = json!({
+            "toolName": "bash",
+            "target": "sudo apt-get install nvidia-driver-580",
+            "warning": "This changes the NVIDIA driver. A local patch of the driver would be lost."
+        });
+        assert_eq!(
+            approval_command(&params),
+            "This changes the NVIDIA driver. A local patch of the driver would be lost. — sudo apt-get install nvidia-driver-580"
+        );
+        // No warning: the text stays as it is.
+        let plain = json!({ "toolName": "bash", "target": "cargo test" });
+        assert_eq!(approval_command(&plain), "cargo test");
+        // An empty warning reads as none.
+        let empty = json!({ "target": "cargo test", "warning": "" });
+        assert_eq!(approval_command(&empty), "cargo test");
+        // A warning with no target and no tool name stands alone.
+        let lone = json!({
+            "warning": "This changes the kernel. The NVIDIA driver must be built again for it."
+        });
+        assert_eq!(
+            approval_command(&lone),
+            "This changes the kernel. The NVIDIA driver must be built again for it."
+        );
     }
 
     /// The clamp: at most `max` characters, never mid-character, "…" when
