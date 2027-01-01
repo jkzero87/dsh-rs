@@ -5011,3 +5011,14 @@ Full build after the change (`cargo clean` then `cargo test --offline`): 4m 05s.
 - Run of 12:57, a request divided by hand: 2 pieces, 5.3 minutes, 0 fixes; A 3.9 minutes, B 4.3.
 - Run of 13:12, a request written normally: 2 pieces, 5.2 minutes, 0 fixes; A 3.0 minutes, B 1.1. Planning took 70 s: 45 s to the first plan, 14 s to correct a READ line, 11 s for the coverage check. The two parts of the request were of different size, so B had nothing else to do.
 - The driver guard (crates/dsh-guard/src/driver.rs) stops the first command of a session that changes the NVIDIA driver or the kernel, and the approval card shows a warning. Its first version missed the real command, because its tests had only the short form: take the test from the command that really failed.
+
+## Tests while working: --release or not, 2027-01-01
+
+Second run of each test after `touch` of the changed file, built once first; the app and root runs went at the same time:
+
+| Where | Without --release | With --release |
+|---|---:|---:|
+| app, `cargo test --offline <name>` | 6.9 s | 46.9 s |
+| root, `cargo test --offline -p dsh-guard driver` | 0.3 s | 20.5 s |
+
+AGENTS.md now uses the form without `--release` in both places.

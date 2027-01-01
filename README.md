@@ -156,8 +156,8 @@ target/release/engine-server --listen HOST:PORT --api-key-file PATH --model-name
 app/target/release/dsh-app                     # finds the engine walking up from the binary
 
 # Tests
-cargo test --release                           # root workspace
-cd app && cargo test --release                 # window
+cargo test                                     # root workspace
+cd app && cargo test                           # window
 ```
 
 To run the model on the Rust engine, follow [docs/build-engine.md](docs/build-engine.md).
