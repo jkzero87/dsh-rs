@@ -182,6 +182,7 @@ use crate::notebook::Notebook;
 use crate::pairturn::{PairLine, PairRun, run_pair_turn};
 use crate::todo_tools::TodoTools;
 use crate::{Message, RequestHead, ToolCall};
+use dsh_guard::driver::system_change;
 use dsh_protocol::{EventData, Record, parse_line};
 
 /// JSON-RPC error codes, as dsh's transport uses them.
@@ -5200,32 +5201,41 @@ impl Approver for JsonRpcApprover {
             .insert(id.clone(), (self.session_id.clone(), tx));
         // dsh's ask shape: session, tool, the exact call, the audit reason.
         let reason = escalation_reason(ask.mode, ask.justification);
+        let mut params = json!({
+            "sessionId": self.session_id,
+            "toolName": ask.tool_name,
+            "callId": ask.call_id,
+            "reason": reason,
+            // The card's fields (piece 10 step 3): the exact target, the
+            // requested mode, the model's justification verbatim, the
+            // judge rule that deferred, and the session folder.
+            "target": ask.target,
+            "mode": ask.mode,
+            "justification": ask.justification,
+            "rule": ask.rule,
+            "cwd": self.cwd,
+            // The call's arguments (piece 10 step 3): the client's card
+            // shows what will be done from them, never by reading files.
+            "arguments": ask.arguments,
+            // The turn grant (piece: allow for this task): true only
+            // when the rule says this ask may be covered by a grant the
+            // user makes now. An `allowed-turn` answer to a false card is
+            // rejected, as dsh treats every unknown outcome.
+            "canGrantTurn": can_grant,
+        });
+        // The red warning of the whole plan: a bash command that changes
+        // the NVIDIA driver or the kernel carries `SystemChange::warning`
+        // in params; without a change the field stays out of the message.
+        if ask.tool_name == "bash"
+            && let Some(change) = system_change(command)
+        {
+            params["warning"] = json!(change.warning());
+        }
         self.out.send(&json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "approval/request",
-            "params": {
-                "sessionId": self.session_id,
-                "toolName": ask.tool_name,
-                "callId": ask.call_id,
-                "reason": reason,
-                // The card's fields (piece 10 step 3): the exact target, the
-                // requested mode, the model's justification verbatim, the
-                // judge rule that deferred, and the session folder.
-                "target": ask.target,
-                "mode": ask.mode,
-                "justification": ask.justification,
-                "rule": ask.rule,
-                "cwd": self.cwd,
-                // The call's arguments (piece 10 step 3): the client's card
-                // shows what will be done from them, never by reading files.
-                "arguments": ask.arguments,
-                // The turn grant (piece: allow for this task): true only
-                // when the rule says this ask may be covered by a grant the
-                // user makes now. An `allowed-turn` answer to a false card is
-                // rejected, as dsh treats every unknown outcome.
-                "canGrantTurn": can_grant,
-            },
+            "params": params,
         }));
         match rx.recv() {
             // The reader rejects (Err) when stdin closed or the answer was

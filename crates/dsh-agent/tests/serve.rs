@@ -1804,6 +1804,125 @@ fn a_stdin_close_mid_ask_rejects_it_and_ends_the_server() {
     assert!(!target.exists(), "the interrupted file was not created");
 }
 
+// ---------------------------------------------------------------------------
+// 3a. The warning of the approval card: a system-changing bash command
+// ---------------------------------------------------------------------------
+
+/// The warning field of the ask: a bash command that changes the NVIDIA
+/// driver carries `SystemChange::warning` in params. The command is text
+/// only — the undefined `$DRIVER_VAR` makes the judge defer (an ask goes
+/// out), and the test rejects it, so nothing ever runs.
+#[test]
+fn a_bash_command_that_changes_the_driver_carries_the_warning() {
+    let dir = workspace("serve-approval-warning-driver");
+    let mut server = spawn_server(
+        vec![
+            bash_escalation_turn("call-driver", "apt install -y nvidia-driver-$DRIVER_VAR"),
+            text_turn("done"),
+        ],
+        dir.join("sessions"),
+    );
+    initialize(&mut server, &dir, true);
+
+    prompt(&server, 2, "s1", "install the driver");
+    wait(&server, 3, "s1");
+
+    // The status and the receipt come first.
+    let frame = server.recv();
+    assert_eq!(frame["method"], "session.status");
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(2));
+
+    // The ask carries the red warning of the driver change.
+    let frame = loop {
+        let frame = server.recv();
+        if frame.get("method").and_then(Value::as_str) == Some("approval/request") {
+            break frame;
+        }
+    };
+    assert_eq!(frame["params"]["toolName"], "bash");
+    assert_eq!(
+        frame["params"]["warning"],
+        json!("This changes the NVIDIA driver. A local patch of the driver would be lost."),
+        "the driver warning is on the wire: {frame}"
+    );
+    let approval_id = frame["id"].clone();
+
+    // rejected: the command never runs, and the turn ends.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": approval_id,
+        "result": {"outcome": "rejected"},
+    }));
+
+    let mut saw_wait = false;
+    while !saw_wait {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.status") | Some("session.event") => {}
+            _ => {
+                assert_eq!(frame["id"], json!(3), "the wait answer: {frame}");
+                saw_wait = true;
+            }
+        }
+    }
+
+    server.close_stdin();
+    server.join();
+}
+
+/// A plain bash command has no system change: params keep no "warning"
+/// field at all. The undefined `$PLAIN_VAR` makes the judge defer, so the
+/// ask goes out; the test rejects it, so nothing runs.
+#[test]
+fn a_plain_bash_command_carries_no_warning() {
+    let dir = workspace("serve-approval-warning-plain");
+    let mut server = spawn_server(
+        vec![bash_escalation_turn("call-plain", "ls $PLAIN_VAR"), text_turn("done")],
+        dir.join("sessions"),
+    );
+    initialize(&mut server, &dir, true);
+
+    prompt(&server, 2, "s1", "list a folder");
+    wait(&server, 3, "s1");
+
+    let frame = server.recv();
+    assert_eq!(frame["method"], "session.status");
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(2));
+    let frame = loop {
+        let frame = server.recv();
+        if frame.get("method").and_then(Value::as_str) == Some("approval/request") {
+            break frame;
+        }
+    };
+    assert_eq!(frame["params"]["toolName"], "bash");
+    assert!(
+        frame["params"].get("warning").is_none(),
+        "a plain command carries no warning field: {frame}"
+    );
+    let approval_id = frame["id"].clone();
+
+    server.send(json!({
+        "jsonrpc": "2.0", "id": approval_id,
+        "result": {"outcome": "rejected"},
+    }));
+
+    let mut saw_wait = false;
+    while !saw_wait {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.status") | Some("session.event") => {}
+            _ => {
+                assert_eq!(frame["id"], json!(3), "the wait answer: {frame}");
+                saw_wait = true;
+            }
+        }
+    }
+
+    server.close_stdin();
+    server.join();
+}
+
 #[test]
 fn an_interrupt_while_an_approval_waits_cancels_the_call_and_the_next_prompt_works() {
     let dir = workspace("serve-approval-interrupt");
