@@ -1,5 +1,5 @@
 use super::*;
-use super::pair_test::AgentsHomeLock;
+use crate::model_control::AgentsHomeLock;
 
 /// Attach-button task (Juan 2026-12-25): the "+ Attach" button wears the
 /// chip — its height equals the effort control's height in both cards, the

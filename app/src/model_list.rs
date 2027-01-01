@@ -165,38 +165,7 @@ fn write_model_file(file: &Path, text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model_control::HomeOverride;
-
-    /// The home-override lock of these tests, the same pattern as the
-    /// agents change's `AgentsHomeLock` (Juan 2026-12-29): that lock lives
-    /// in a private module of `layout_test` and cannot be reached from
-    /// here, so the tests below keep their own — they never run at once,
-    /// and one test's fake home never moves under another.
-    static MODEL_LIST_HOME_LOCK: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-
-    /// The lock's guard: it releases the lock on drop, even on a panic.
-    struct HomeLock;
-
-    impl HomeLock {
-        fn acquire() -> Self {
-            use std::sync::atomic::Ordering as O;
-            while MODEL_LIST_HOME_LOCK
-                .compare_exchange(false, true, O::Acquire, O::Relaxed)
-                .is_err()
-            {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            HomeLock
-        }
-    }
-
-    impl Drop for HomeLock {
-        fn drop(&mut self) {
-            use std::sync::atomic::Ordering as O;
-            MODEL_LIST_HOME_LOCK.store(false, O::Release);
-        }
-    }
+    use crate::model_control::{AgentsHomeLock, HomeOverride};
 
     /// A temp folder that removes itself when the test ends, even on
     /// failure.
@@ -242,7 +211,7 @@ mod tests {
     /// folder, the name the short name of the file, `exists` the file's.
     #[test]
     fn the_list_skips_comments_and_empty_lines_and_expands_tilde() {
-        let _lock = HomeLock::acquire();
+        let _lock = AgentsHomeLock::acquire();
         let dir = temp_dir("list");
         let _home = HomeOverride::set(&dir);
         write_list(
@@ -266,7 +235,7 @@ mod tests {
     /// without its extension; a third, unique short name keeps it.
     #[test]
     fn two_entries_with_the_same_short_name_use_the_file_names() {
-        let _lock = HomeLock::acquire();
+        let _lock = AgentsHomeLock::acquire();
         let dir = temp_dir("same-name");
         let _home = HomeOverride::set(&dir);
         write_list(
@@ -285,7 +254,7 @@ mod tests {
     /// back exactly.
     #[test]
     fn choose_then_put_back_restores_the_old_model_file() {
-        let _lock = HomeLock::acquire();
+        let _lock = AgentsHomeLock::acquire();
         let dir = temp_dir("choose-old");
         let _home = HomeOverride::set(&dir);
         write_list(&dir, "");
@@ -308,7 +277,7 @@ mod tests {
     /// folder, and `put_back` removes the file it wrote.
     #[test]
     fn choose_without_an_old_file_and_put_back_remove_the_file() {
-        let _lock = HomeLock::acquire();
+        let _lock = AgentsHomeLock::acquire();
         let dir = temp_dir("choose-new");
         let _home = HomeOverride::set(&dir);
         // No config folder at all: `choose` must make it.

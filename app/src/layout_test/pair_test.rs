@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::model_control::AgentsHomeLock;
+
 fn build_agent_blocks_view(
     cap: Probe,
     finish: bool,
@@ -963,38 +965,6 @@ async fn the_two_agent_switch_rides_the_prompt(cx: &mut TestAppContext) {
     );
 
     leak_client(cx, &view);
-}
-
-/// The home override is a global (Juan 2026-12-29): the tests that use
-/// it hold this lock for their whole body, so one test's fake folder is
-/// never overwritten by another's. A spin lock with a dropping guard —
-/// the tests hold it across await points, which a `Mutex` guard may not
-/// cross. The close-card tests (Juan 2026-12-31) share it: they point the
-/// home override at their own fake folder too.
-static AGENTS_HOME_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The agents-change test lock's guard: it releases the lock on drop,
-/// even when the test panics.
-pub(crate) struct AgentsHomeLock;
-
-impl AgentsHomeLock {
-    pub(crate) fn acquire() -> Self {
-        use std::sync::atomic::Ordering as O;
-        while AGENTS_HOME_LOCK
-            .compare_exchange(false, true, O::Acquire, O::Relaxed)
-            .is_err()
-        {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        AgentsHomeLock
-    }
-}
-
-impl Drop for AgentsHomeLock {
-    fn drop(&mut self) {
-        use std::sync::atomic::Ordering as O;
-        AGENTS_HOME_LOCK.store(false, O::Release);
-    }
 }
 
 /// A fake engine folder for the agents change (Juan 2026-12-29):

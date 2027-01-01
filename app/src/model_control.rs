@@ -78,6 +78,43 @@ impl Drop for HomeOverride {
     }
 }
 
+/// The home override is a global (Juan 2026-12-29): the tests that use
+/// it hold this lock for their whole body, so one test's fake folder is
+/// never overwritten by another's. A spin lock with a dropping guard —
+/// the tests hold it across await points, which a `Mutex` guard may not
+/// cross. It lives beside [`HomeOverride`] (Juan 2027-01-01) so every
+/// test group that overrides the home takes the same lock: the agents
+/// change, the close-card, the model-menu and the model list tests.
+#[cfg(test)]
+static AGENTS_HOME_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The agents-change test lock's guard: it releases the lock on drop,
+/// even when the test panics.
+#[cfg(test)]
+pub(crate) struct AgentsHomeLock;
+
+#[cfg(test)]
+impl AgentsHomeLock {
+    pub(crate) fn acquire() -> Self {
+        use std::sync::atomic::Ordering as O;
+        while AGENTS_HOME_LOCK
+            .compare_exchange(false, true, O::Acquire, O::Relaxed)
+            .is_err()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        AgentsHomeLock
+    }
+}
+
+#[cfg(test)]
+impl Drop for AgentsHomeLock {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering as O;
+        AGENTS_HOME_LOCK.store(false, O::Release);
+    }
+}
+
 /// The log of a start (Juan 2026-12-24): `~/.local/state/dsh-app/
 /// model-start.log`, written new each time.
 pub fn start_log() -> PathBuf {

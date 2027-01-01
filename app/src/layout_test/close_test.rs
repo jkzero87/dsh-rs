@@ -14,7 +14,7 @@
 
 use super::*;
 
-use super::pair_test::AgentsHomeLock;
+use crate::model_control::AgentsHomeLock;
 
 /// A fake home folder for the close-card tests: `bin/chao` appends one
 /// line to `order` and exits 0. `broken` true leaves the script without
