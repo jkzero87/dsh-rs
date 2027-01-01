@@ -449,6 +449,19 @@ impl Driver {
         self.write(&prompt_cmd(request, &self.inner.cfg, &image_keys))?;
         let (handle, ntok) = self.read_prompt_reply()?;
 
+        // 1b. 2026-12-31: the prompt's token count is known — before the run
+        // goes to the engine, a prompt that leaves no room for at least one
+        // output token ends the request with the window error and releases
+        // what the prompt holds. dsh-agent's `is_length_rejection` recognizes
+        // the text, compacts and retries once.
+        let context = i64::from(self.inner.cfg.max_context);
+        if ntok as i64 >= context {
+            let _ = self.write(format!("PFREE {handle}\n").as_bytes());
+            return Err(io::Error::other(format!(
+                "request exceeds the context window: prompt ({ntok} tokens), context ({context})"
+            )));
+        }
+
         // 2. PMATCH — the driver asks once: the answer only says whether the
         //    slot holds this prompt already (the reused count the SSE carries
         //    comes from the RESUME/REUSED lines) — then BGEN.
@@ -470,6 +483,15 @@ impl Driver {
             .nth(2)
             .and_then(|w| w.parse().ok())
             .unwrap_or(0);
+        // 2026-12-31: prompt + max new tokens over the context — lower the
+        // max new tokens to what fits. The BGEN's own ceiling is the n=0 one
+        // (the context minus the engine's slack); the prompt-dependent clamp
+        // is this — a request whose prompt leaves less room than its max_new.
+        let bgen = if ntok as i64 + bgen_max > context {
+            bgen_with_max(&bgen, context - ntok as i64)
+        } else {
+            bgen
+        };
         // The request's own max_new, before the thinking budget narrows it:
         // the budget-wrap case checks the BGEN's max against it, and a reply
         // that ends inside the thinking keeps its room against it.
