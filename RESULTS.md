@@ -5031,3 +5031,16 @@ AGENTS.md now uses the form without `--release` in both places.
 - Run of 14:28: 2 pieces, 4.4 minutes, 1 fix.
 - Changing the model from the menu, one engine on each card: Swift was ready on both in 62 s.
 - Memory with two engines: each keeps 15.03 GiB of pinned RAM; the lowest free RAM of the 12:50 to 14:44 run was 5,016 MiB, and the guard stops an engine below 3,072.
+
+## GPU clock offsets, 2027-01-01
+
+Swift joined on both cards (--gpu-mode tensor), real agent work, log `~/logs/qwen4_both_8094_20270101_145453.log`. ms per step at the same draft length (3.2 drafts proposed per step), from a linear fit of ms against steps and drafts proposed:
+
+| Setting | ms per step | Replies |
+|---|---:|---:|
+| stock, memory 13801 MHz | 10.85 | 99 |
+| memory offset +2000, 14801 MHz | 10.62 | 72, from line 744 |
+| memory offset +6000, 16801 MHz | 9.53 | 67, from line 818 |
+| memory +6000 and core +200, about 2930 and 2985 MHz | 9.24 | 43, from line 887 |
+
+Hottest readings of the chip: 54 C on card 0 and 74 C on card 1. The memory temperature is not measured. Each setting ran for only 2 to 4 minutes, so this says nothing yet about stability. NVML counts the memory offset double: +2000 raises the clock by 1000 MHz.

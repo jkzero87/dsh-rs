@@ -22,6 +22,7 @@ DEST_CONF=/etc/vram-clock.conf
 DEST_UNIT_DIR=/etc/systemd/system
 SERVICE=$DEST_UNIT_DIR/vram-clock.service
 TIMER=$DEST_UNIT_DIR/vram-clock.timer
+STATE_DIR=/var/lib/vram-clock
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "necesita root: sudo $0 ${1:-}" >&2
@@ -33,10 +34,16 @@ for f in "$TOOL_SRC" "$APPLY_SRC" "$CONF_SRC" "$UNIT_SRC_DIR/vram-clock.service"
 done
 
 if [ "${1:-}" = uninstall ]; then
+    # primero se para el servicio, mientras su script sigue instalado: el
+    # ExecStop revoca los offsets y quita el marcador de sesion activa. Si se
+    # borraran los archivos antes, los offsets quedarian aplicados y el
+    # marcador se leeria como un fallo en la siguiente instalacion.
+    systemctl stop vram-clock.service 2>/dev/null || true
     systemctl disable --now vram-clock.timer 2>/dev/null || true
     rm -f "$SERVICE" "$TIMER" "$DEST_BIN/vram_clock.py" "$DEST_BIN/vram-clock-apply" "$DEST_CONF"
+    rm -rf "$STATE_DIR"
     systemctl daemon-reload
-    echo "desinstalado: unidades, copias de $DEST_BIN y $DEST_CONF eliminados"
+    echo "desinstalado: unidades, copias de $DEST_BIN y $STATE_DIR eliminados; $DEST_CONF se quita siempre, editada o no"
     exit 0
 fi
 
