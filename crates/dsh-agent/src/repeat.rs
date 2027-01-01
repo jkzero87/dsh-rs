@@ -314,10 +314,6 @@ mod tests {
     const SEARCH_OK: &str =
         "1. Page\n   https://example.com/a\n\n[web_search] engines used: keenable; engines failed: none; time: 1.00s\n";
 
-    /// The same, with the English-only note line dsh-web prints just before the marker.
-    const SEARCH_OK_WITH_NOTE: &str =
-        "1. Page\n   https://example.com/a\n\nnote: only English was searched; before you say that something has no fix, search again with --zh\n[web_search] engines used: keenable; engines failed: none; time: 1.00s\n";
-
     #[test]
     fn same_call_eight_times_reminds_at_three_five_and_eight() {
         let mut guard = RepeatGuard::default();
@@ -413,20 +409,6 @@ mod tests {
         assert!(repeater.observe("bash", &err).is_none());
         // A successful dsh-web search sets all counts to 0.
         assert!(repeater.observe("bash", SEARCH_OK).is_none());
-        assert!(repeater.observe("bash", &err).is_none());
-        assert!(repeater.observe("bash", &err).is_none());
-        assert!(repeater.observe("bash", &err).is_some());
-    }
-
-    #[test]
-    fn search_with_the_english_note_line_still_empties_the_counts() {
-        let mut repeater = FailureRepeater::default();
-        let err = failed("[stderr]\nssh failed: connection refused\n", 255);
-        assert!(repeater.observe("bash", &err).is_none());
-        assert!(repeater.observe("bash", &err).is_none());
-        // The note line sits between the results and the marker; the marker is still
-        // the last line, so the search is recognized as successful.
-        assert!(repeater.observe("bash", SEARCH_OK_WITH_NOTE).is_none());
         assert!(repeater.observe("bash", &err).is_none());
         assert!(repeater.observe("bash", &err).is_none());
         assert!(repeater.observe("bash", &err).is_some());

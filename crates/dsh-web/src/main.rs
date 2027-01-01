@@ -1,15 +1,19 @@
 //! dsh-web CLI (piece W1 + piece W2):
 //!   `dsh-web fetch URL [--query TEXT]`
-//!   `dsh-web search QUERY [--max N] [--zh "中文查询"]`  (piece W2: search over the chosen
+//!   `dsh-web search QUERY [--max N] [--zh "中文查询" | --en]`  (piece W2: search over the chosen
 //!   keyless engines; `--zh` runs the English and the Chinese search at the same time and
-//!   prints two lists, titled "English" and "Chinese", each with its own `[web_search]` line)
+//!   prints two lists, titled "English" and "Chinese", each with its own `[web_search]` line;
+//!   `--en` searches only in English)
 //!
 //! stdout: the focused text and the `[web_fetch]` render line (fetch), or numbered results and the
 //! `[web_search]` last line (search): `[web_search] engines used, engines failed and why, time`.
-//! A search without `--zh` whose query carries no Chinese text prints one note line just before
-//! that last line: only English was searched.
+//! A search with neither `--zh` nor `--en` and a query that carries no Chinese text does not run:
+//! exit 2 and one line on stderr that asks for the Chinese query (or `--en` for a simple fact).
+//! `--zh` and `--en` together are a usage error. A query that carries Chinese text and no flag
+//! searches as before.
 //! stderr: one clear line on failure. fetch exits: 0 ok, 1 network/HTTP, 2 bad args, 3 body not text.
-//! search exits: 0 ok, 1 every engine failed, 2 bad args, 4 engines answered but found nothing.
+//! search exits: 0 ok, 1 every engine failed, 2 bad args (also no language asked), 4 engines
+//! answered but found nothing.
 //! With `--zh` the rule covers both runs: 0 when at least one language has results; the
 //! failed language's list is replaced by one line that says why it failed.
 //!
@@ -67,9 +71,12 @@ fn run() -> Result<(), Fail> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args)? {
         Command::Fetch { url, query } => fetch_cmd(&url, query),
-        Command::Search { query, max_results, skip, zh } => match zh {
-            None => search_cmd(&query, max_results, skip),
+        Command::Search { query, max_results, skip, zh, en } => match zh {
             Some(zh) => search_bilingual(&query, &zh, max_results, skip),
+            // No `--zh`: `--en` (English only) or a query that carries Chinese text run;
+            // anything else does not run — the caller must ask for the Chinese query.
+            None if !plain_search_allowed(&query, en) => Err((2, LANG_REQUIRED.to_string())),
+            None => search_cmd(&query, max_results, skip),
         },
     }
 }
@@ -351,7 +358,7 @@ fn search_cmd(query: &str, max_results: usize, skip: Option<Engine>) -> Result<(
     let max_results = max_results.min(MAX_RESULTS_CAP);
     let run = gather(query, max_results, skip, &fetch_engine, &EN_PHASE1, &EN_PHASE2);
 
-    print!("{}", render_search(query, &run, max_results));
+    print!("{}", render_search(&run, max_results));
     if !run.lists.is_empty() {
         return Ok(());
     }
@@ -365,24 +372,27 @@ fn search_cmd(query: &str, max_results: usize, skip: Option<Engine>) -> Result<(
     }
 }
 
-/// The one line an English-only search prints just before the `[web_search]` line: only
-/// English was searched, so "no fix" is not yet a word the caller may use. A query that
-/// already carries Chinese text gets no note: the search was not an English one.
-const ENGLISH_ONLY_NOTE: &str =
-    "note: only English was searched; before you say that something has no fix, search again with --zh\n";
+/// The one stderr line a search with neither `--zh` nor `--en` gets when the query carries no
+/// Chinese text: nothing runs; the caller picks the languages. The flag replaces the old
+/// English-only note line.
+const LANG_REQUIRED: &str =
+    "add --zh \"the same question in Chinese\" to search both languages, or --en when it is a simple fact (a version, a price, a date)";
 
-/// The whole stdout of an English-only search, as text: the numbered list — when the
-/// engines answered with results — the note when the query is not Chinese, and the
-/// `[web_search]` line last, whether the search answered or failed.
-fn render_search(query: &str, run: &LangRun, max_results: usize) -> String {
+/// A search without `--zh` runs only when `--en` was given or the query carries Chinese text;
+/// anything else exits 2 with [`LANG_REQUIRED`] before any engine is asked.
+fn plain_search_allowed(query: &str, en: bool) -> bool {
+    en || has_cjk(query)
+}
+
+/// The whole stdout of a plain search (`--en`, or a Chinese query with no flag), as text: the
+/// numbered list — when the engines answered with results — and the `[web_search]` line last,
+/// whether the search answered or failed.
+fn render_search(run: &LangRun, max_results: usize) -> String {
     let mut out = String::new();
     if !run.lists.is_empty() {
         let merged = merge_results(&run.lists);
         let shown = merged.into_iter().take(max_results).collect::<Vec<_>>();
         out.push_str(&results_text(&shown));
-    }
-    if !has_cjk(query) {
-        out.push_str(ENGLISH_ONLY_NOTE);
     }
     out.push_str(&last_line_text(&run.outcomes, run.elapsed));
     out
@@ -597,13 +607,13 @@ fn last_line_text(outcomes: &[EngineOutcome], elapsed: Duration) -> String {
 /// A parsed invocation.
 enum Command {
     Fetch { url: String, query: Option<String> },
-    Search { query: String, max_results: usize, skip: Option<Engine>, zh: Option<String> },
+    Search { query: String, max_results: usize, skip: Option<Engine>, zh: Option<String>, en: bool },
 }
 
-/// `dsh-web fetch URL [--query TEXT]` / `dsh-web search QUERY [--max N] [--zh "中文查询"]` —
+/// `dsh-web fetch URL [--query TEXT]` / `dsh-web search QUERY [--max N] [--zh "中文查询" | --en]` —
 /// anything else is a usage error (exit 2).
 fn parse_args(args: &[String]) -> Result<Command, Fail> {
-    let usage = "usage: dsh-web fetch URL [--query TEXT] | dsh-web search QUERY [--max N] [--zh \"中文查询\"]";
+    let usage = "usage: dsh-web fetch URL [--query TEXT] | dsh-web search QUERY [--max N] [--zh \"中文查询\" | --en]";
     let Some(first) = args.first() else {
         return Err((2, usage.to_string()));
     };
@@ -634,6 +644,8 @@ fn parse_args(args: &[String]) -> Result<Command, Fail> {
             // hidden option: --skip ENGINE — leaves an exhausted engine out of a run
             let mut skip: Option<Engine> = None;
             let mut zh: Option<String> = None;
+            // --en: search only in English, as a search without --zh did before this flag.
+            let mut en = false;
             let mut i = 1;
             while i < args.len() {
                 if args[i] == "--max" {
@@ -654,6 +666,9 @@ fn parse_args(args: &[String]) -> Result<Command, Fail> {
                     }
                     zh = Some(args[i + 1].clone());
                     i += 2;
+                } else if args[i] == "--en" {
+                    en = true;
+                    i += 1;
                 } else if args[i] == "--skip" {
                     if i + 1 >= args.len() {
                         return Err((2, "--skip requires a value".to_string()));
@@ -675,7 +690,10 @@ fn parse_args(args: &[String]) -> Result<Command, Fail> {
             let Some(query) = query else {
                 return Err((2, format!("missing query. {usage}")));
             };
-            Ok(Command::Search { query, max_results, skip, zh })
+            if zh.is_some() && en {
+                return Err((2, "--zh and --en together: use one language flag, not both".to_string()));
+            }
+            Ok(Command::Search { query, max_results, skip, zh, en })
         }
         _ => Err((2, usage.to_string())),
     }
@@ -879,46 +897,43 @@ mod tests {
     }
 
     #[test]
-    fn english_search_prints_the_note_right_before_the_web_search_line() {
-        // with results: the note is the one line just before the [web_search] line
-        let text = render_search("gpui wayland paste", &english_run(), 8);
-        assert!(
-            text.ends_with(&format!(
-                "{ENGLISH_ONLY_NOTE}[web_search] engines used: keenable; engines failed: none; time: 1.00s\n"
-            )),
-            "{text}"
+    fn no_flag_without_chinese_does_not_search_and_asks_for_a_language() {
+        // the gate decides before any engine runs: a non-Chinese query with no flag
+        // exits 2 with the one line that asks for the Chinese query (or --en)
+        assert!(!plain_search_allowed("gpui wayland paste", false));
+        assert_eq!(
+            LANG_REQUIRED,
+            "add --zh \"the same question in Chinese\" to search both languages, or --en when it is a simple fact (a version, a price, a date)"
         );
-        // found nothing / every engine failed: the note is still printed
-        let failed = LangRun {
-            outcomes: vec![bad(Engine::Keenable, "HTTP 503")],
-            lists: vec![],
-            list_engines: vec![],
-            elapsed: Duration::from_millis(300),
-        };
-        let text2 = render_search("another english query", &failed, 8);
-        assert!(
-            text2.ends_with(&format!(
-                "{ENGLISH_ONLY_NOTE}[web_search] engines used: none; engines failed: keenable (HTTP 503); time: 0.30s\n"
-            )),
-            "{text2}"
-        );
+        // --en, or a Chinese query with no flag, passes the gate and searches
+        assert!(plain_search_allowed("gpui wayland paste", true));
+        assert!(plain_search_allowed("gpui 粘贴 无效", false));
     }
 
     #[test]
-    fn zh_search_prints_no_note() {
-        let text = render_bilingual(&english_run(), &chinese_run(), "查询", 8);
-        assert!(!text.contains("only English was searched"), "{text}");
-    }
-
-    #[test]
-    fn a_chinese_query_without_zh_prints_no_note() {
-        let text = render_search("gpui 粘贴 无效", &english_run(), 8);
-        assert!(!text.contains("only English was searched"), "{text}");
-        // the [web_search] line stays the last one
+    fn en_search_prints_the_plain_search_output() {
+        // --en runs the plain search: the numbered list, then the [web_search] line last
+        let text = render_search(&english_run(), 8);
+        assert!(text.starts_with("1. English page\n   https://en.example/a\n"), "{text}");
         assert!(
             text.ends_with("[web_search] engines used: keenable; engines failed: none; time: 1.00s\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn search_flags_parse_and_zh_with_en_is_a_usage_error() {
+        fn args(parts: &[&str]) -> Vec<String> {
+            parts.iter().map(|s| s.to_string()).collect()
+        }
+        let ok = parse_args(&args(&["search", "rust", "--en"])).expect("--en parses");
+        assert!(matches!(ok, Command::Search { en: true, zh: None, .. }));
+        let clash = match parse_args(&args(&["search", "rust", "--zh", "中文", "--en"])) {
+            Err(e) => e,
+            Ok(_) => panic!("--zh with --en is a usage error"),
+        };
+        assert_eq!(clash.0, 2);
+        assert!(clash.1.contains("--zh and --en"), "{}", clash.1);
     }
 
     #[test]

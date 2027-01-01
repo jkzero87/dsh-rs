@@ -142,7 +142,7 @@ fn binary_with_spaces_is_shell_quoted() {
     let message = developer_message(Some(&exe), None);
     let quoted = format!("'{}'", binary.display());
     assert!(
-        message.contains(&format!("`{quoted} search \"QUERY\"`")),
+        message.contains(&format!("`{quoted} search \"QUERY\" --zh \"中文查询\"`")),
         "the path must be shell-quoted: {message}"
     );
     assert!(
