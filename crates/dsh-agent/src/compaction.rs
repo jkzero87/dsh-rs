@@ -794,6 +794,33 @@ impl Compactor {
         self
     }
 
+    /// Prices the compactor with the refused request's real size (the
+    /// 2026-12-31 incident): the byte fallback underpriced a dense tool
+    /// result, the request went out, and the server refused it naming the
+    /// prompt's tokens. From `prompt_tokens` — the count the refusal names,
+    /// or the window when it names none — and the refused request's bytes,
+    /// [`Compactor::estimate`] and [`Compactor::ratio`] price with the real
+    /// ratio from then on, and the shortening after the rejection knows
+    /// the size it must bring down. The refused request's reply never
+    /// entered, so it counts no completion tokens; `messages_end` is where
+    /// the messages ended when the request went out.
+    pub fn set_rejection_basis(
+        &mut self,
+        prompt_tokens: i64,
+        request_bytes: usize,
+        messages_end: usize,
+    ) {
+        if request_bytes == 0 || prompt_tokens <= 0 {
+            return;
+        }
+        self.basis = Some(Basis {
+            request_bytes,
+            messages_end,
+            prompt_tokens,
+            completion_tokens: 0,
+        });
+    }
+
     /// The estimated tokens of the next request, or `None` before the first
     /// response (and while the basis is degenerate). What counts: the prompt
     /// (`inputTokens` + `cacheReadTokens`), the last priced reply's own tokens
@@ -1219,7 +1246,15 @@ impl Compactor {
     }
 
     /// The server rejected a request for length (requirement 7): compact
-    /// once, whatever the estimate. Returns whether the conversation shrank.
+    /// once, whatever the estimate. The summary splices a checkpoint — or
+    /// the range was empty, or the summary failed — and the estimate still
+    /// stands over the trigger: the largest tool results, the newest
+    /// included (the 2026-12-31 incident: the result that overflowed sat in
+    /// the retained tail the summary never reached), shorten with the
+    /// plan's trim/mask, as [`Compactor::before_call`] does after its
+    /// summary. Returns whether the conversation shrank by any of these
+    /// ways, so the loop's one retry goes out; without a shrink the
+    /// server's error ends the turn.
     pub fn compact_after_rejection(
         &mut self,
         conversation: &mut Conversation,
@@ -1234,10 +1269,23 @@ impl Compactor {
         // rejected a request for length, so the window is tight and the
         // prune plan lands first, as before.
         self.changed = false;
-        matches!(
+        let mut shrunk = matches!(
             self.compact(conversation, summarizer, log, turn, user_ledger, false),
             CompactOutcome::Done
-        )
+        );
+        // 2026-12-31: the estimate still stands over the trigger — the
+        // largest tool result, the newest included, sits in the retained
+        // tail: shorten it, or the one retry would carry the same request
+        // the server just refused.
+        let estimate = match self.estimate(conversation) {
+            Some(value) => value,
+            None => conversation.messages_end() as f64 * FALLBACK_RATIO,
+        };
+        if estimate > self.compact_at as f64 {
+            let after = self.shorten_to_trigger(conversation, log, estimate);
+            shrunk = shrunk || after < estimate;
+        }
+        shrunk
     }
 
     /// 2026-12-31: the estimate still over the trigger after a compaction —
@@ -2091,6 +2139,16 @@ pub fn is_length_rejection(error: &str) -> bool {
     (names_context && exceeded)
         || lower.contains("maximum context length")
         || lower.contains("max context length")
+}
+
+/// The prompt token count a length rejection names (the 2026-12-31
+/// incident): the engine's refusal carries "prompt (N tokens)" — the real
+/// size of the request the byte fallback underpriced. `None` when the text
+/// carries no number, and the window stands in for the size.
+pub fn rejection_prompt_tokens(error: &str) -> Option<i64> {
+    let (_, rest) = error.split_once("prompt (")?;
+    let end = rest.find(')')?;
+    rest[..end].rsplit_once(' ')?.0.parse().ok()
 }
 
 /// One integer field of a usage object; missing or null counts as 0, as

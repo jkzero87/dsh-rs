@@ -6717,6 +6717,204 @@ fn a_length_rejection_ends_the_turn_without_a_model_retry() {
     client.join();
 }
 
+/// The 2026-12-31 gap 46d7628 left: a reopened session's newest tool result
+/// is dense hex — the byte fallback (0.25 tokens per byte) prices the
+/// conversation under the trigger, the request goes out, and the server
+/// refuses it for length. The shared body of the two tests: `refusal` is
+/// the status body the server answers the reopened session's first prompt
+/// with — carrying "prompt (N tokens)" or not.
+///
+/// The loop must price the refusal with the real size (N, or the window
+/// when it names none), compact, and — the summary splices a checkpoint
+/// but the estimate stands over the trigger — shorten the largest result,
+/// the newest included, so the one retry goes out under the trigger and
+/// the turn completes.
+fn dense_result_refused_shortens_and_retries(name: &str, refusal: &str) {
+    let dir = workspace(name);
+    let root = dir.join("sessions");
+    // Dense lines: decimal digits for the older file, hex for the big one,
+    // so the markers below tell the two apart. The read tool keeps both
+    // files whole (under the 51,200-byte output cap and the line cap).
+    let decimal_line = "0123456789".repeat(200);
+    let hex_line = "0123456789abcdef".repeat(125);
+    let decimal = std::iter::repeat_n(decimal_line.as_str(), 4)
+        .collect::<Vec<&str>>()
+        .join("\n");
+    let big = std::iter::repeat_n(hex_line.as_str(), 25)
+        .collect::<Vec<&str>>()
+        .join("\n");
+    fs::write(dir.join("mid.txt"), &decimal).expect("mid.txt");
+    fs::write(dir.join("big.txt"), &big).expect("big.txt");
+    // The markers: the decimal run never sits in hex text (hex breaks it
+    // with "abcdef"), the hex run never sits in decimal text.
+    let decimal_marker = "01234567890123456789";
+    let hex_marker = "abcdef0123456789abcdef";
+    let compact_at = dsh_agent::compaction::DEFAULT_COMPACT_AT;
+    let small = json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15});
+
+    // A: two prompts — the older one reads mid.txt and answers, the newer
+    // one reads big.txt and answers. The basis stays tiny (the usage is
+    // small), so A compacts nothing and the log is a plain conversation.
+    let model_a = ModelServer::spawn(vec![]);
+    let requests_a = Arc::new(Mutex::new(Vec::new()));
+    let factory_a = {
+        let script = Arc::new(Mutex::new(VecDeque::from(vec![
+            read_big_turn("mid.txt", "call-mid", small.clone()),
+            read_big_turn("big.txt", "call-big", small.clone()),
+            usage_turn(vec![Block::Text("noted".to_string())], small.clone(), "stop"),
+            usage_turn(vec![Block::Text("done".to_string())], small.clone(), "stop"),
+        ])));
+        let requests = Arc::clone(&requests_a);
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&script),
+                requests: Arc::clone(&requests),
+            }) as Box<dyn Model>
+        }) as Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>
+    };
+    let mut server_a = spawn_with_factory(
+        model_a.base_url.clone(),
+        factory_a,
+        requests_a,
+        Arc::new(AtomicBool::new(false)),
+        root.clone(),
+        compact_at,
+        vec![Duration::from_millis(5); 5],
+        None,
+    );
+    initialize(&mut server_a, &dir, false);
+    prompt(&server_a, 1, "s1", "old");
+    wait(&server_a, 2, "s1");
+    collect_until_idle(&server_a, "s1");
+    prompt(&server_a, 3, "s1", "one");
+    wait(&server_a, 4, "s1");
+    collect_until_idle(&server_a, "s1");
+    assert_eq!(
+        server_a.request_log().len(),
+        4,
+        "A sent four model requests, none compacted"
+    );
+    server_a.close_stdin();
+    server_a.join();
+    drop(model_a);
+    let id_a = only_session_id(&root);
+
+    // B resumes A's log: no basis, and the fallback estimate of the
+    // ~62 KB conversation (~15,500 tokens) sits under the 107,520
+    // trigger — the first request goes out whole and the server refuses
+    // it for length. The summary and the retry ride the same server:
+    // refusal, summary, retry — three connections.
+    let model_b = ModelServer::spawn_behaviors(vec![
+        Behavior::Status {
+            code: 400,
+            reason: "Bad Request",
+            body: refusal.to_string(),
+        },
+        good_sse("Progress: the files were read."),
+        good_sse("done"),
+    ]);
+    let mut server_b = spawn_server_live(model_b.base_url.clone(), root.clone());
+    // Deltas on: the rejection path's window reset is one of the frames
+    // the test reads.
+    initialize_with_deltas(&mut server_b, &dir, false, true);
+    let frame = resume(&server_b, 1, &id_a);
+    assert_eq!(frame["result"], json!({}), "the resume answers {{}}: {frame}");
+    prompt(&server_b, 2, &id_a, "two");
+    wait(&server_b, 3, &id_a);
+    // Everything up to the wait's answer: the resume's trailing idle, the
+    // prompt's receipt and the turn's events.
+    let mut frames = Vec::new();
+    loop {
+        let frame = server_b.recv();
+        if frame.get("id") == Some(&json!(3)) {
+            assert!(frame.get("error").is_none(), "the wait answered: {frame}");
+            break;
+        }
+        frames.push(frame);
+    }
+
+    assert_eq!(
+        turn_end_kind(&frames),
+        json!("completed"),
+        "the retried request completed the turn: {frames:#?}"
+    );
+    assert_eq!(
+        model_b.connection_count(),
+        3,
+        "refusal, summary and retry — one retry only"
+    );
+    let reqs = model_b.request_log();
+    assert_eq!(reqs.len(), 3, "three requests reached the server: {reqs:#?}");
+    // The refused request went out whole: the fallback underpriced the
+    // dense result and the big text sits in it, unpruned.
+    assert!(
+        reqs[0].contains(hex_marker) && reqs[0].contains(decimal_marker),
+        "the refused request carried the whole conversation"
+    );
+    // The markers as they sit inside the request's JSON (the constants
+    // carry newlines the request escapes; the text between them does not).
+    let prune_text = "[... tool result middle pruned ...]";
+    assert!(
+        !reqs[0].contains(prune_text),
+        "the refused request carried no prune marker"
+    );
+    // The summary request: the conversation up to the range end (mid.txt
+    // included) plus the instruction — the big result stays out of it.
+    assert!(
+        reqs[1].contains("CONTEXT CHECKPOINT COMPACTION")
+            && reqs[1].contains(decimal_marker)
+            && !reqs[1].contains(hex_marker),
+        "the summary request covers the older range alone"
+    );
+    // The retry: the checkpoint spliced the older range, the newest result
+    // shortened with the plan's trim — the request sits far under the
+    // trigger the fallback never priced it at.
+    assert!(
+        reqs[2].contains(dsh_agent::compaction::CHECKPOINT_PREAMBLE)
+            && reqs[2].contains(prune_text)
+            && !reqs[2].contains(decimal_marker),
+        "the retry carries the checkpoint and the shortened result"
+    );
+    assert!(
+        reqs[2].len() < 30_000,
+        "the retry request is far under the trigger: {} bytes",
+        reqs[2].len()
+    );
+    assert!(
+        llm_retry_events(&root).is_empty(),
+        "the length rejection is not a model retry"
+    );
+    assert!(
+        !reset_delta_frames(&frames).is_empty(),
+        "the rejection path reset the window: {frames:#?}"
+    );
+
+    server_b.close_stdin();
+    server_b.join();
+}
+
+/// 2026-12-31 (the gap 46d7628 left), refusal with the count: the server
+/// names "prompt (N tokens)" over the window; the loop prices the
+/// compactor with N and the refused request's bytes, the summary lands,
+/// the newest result shortens, and the one retry completes the turn.
+#[test]
+fn a_dense_result_refused_with_its_token_count_shortens_and_the_retry_completes() {
+    dense_result_refused_shortens_and_retries(
+        "serve-dense-refusal-count",
+        "request exceeds the context window: prompt (131553 tokens), context (131072)",
+    );
+}
+
+/// The same with a refusal that carries no number: the window stands in
+/// for the refused request's size, and the rest is the same.
+#[test]
+fn a_dense_result_refused_without_a_number_shortens_and_the_retry_completes() {
+    dense_result_refused_shortens_and_retries(
+        "serve-dense-refusal-no-count",
+        "request exceeds the context window: the prompt is too long for the context (131072); requests are never truncated",
+    );
+}
+
 #[test]
 fn six_dropped_connections_end_the_turn_in_error_after_six_calls() {
     let dir = workspace("serve-retry-exhausted");

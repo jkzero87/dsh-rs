@@ -855,6 +855,17 @@ fn run_logged_inner(
             && let Some((compactor, summarizer)) = compaction.as_mut()
             && compaction::is_length_rejection(error)
         {
+            // The 2026-12-31 gap (46d7628 left): the byte fallback
+            // underpriced the refused request — dense text prices under the
+            // trigger — so the estimate and the ratio the rejection path
+            // works with are the fallback's, not the real one. The refusal
+            // names the prompt's tokens: price the compactor with that real
+            // size and the refused request's bytes (the window stands in
+            // when the text carries no number), so estimate() and ratio()
+            // are the real ones for the shortening that follows.
+            let prompt_tokens = compaction::rejection_prompt_tokens(error)
+                .unwrap_or_else(|| compactor.window() as i64);
+            compactor.set_rejection_basis(prompt_tokens, request_bytes, request_messages_end);
             // Requirement 6 (piece 10): the retried call starts clean — the
             // window drops the failed attempt's partial text with a reset.
             if let Some(stop) = stop.as_ref() {
