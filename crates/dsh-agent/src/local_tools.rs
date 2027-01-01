@@ -133,6 +133,12 @@ pub struct LocalTools {
     /// guard judge — not judged, not sent to the user, not run. `None`
     /// changes nothing.
     protect_dir: Option<PathBuf>,
+    /// The kinds of system change (NVIDIA driver, kernel) this session has
+    /// already refused once: the first escalated `bash` call of a kind is
+    /// not run, not judged and not sent to the user — it returns the
+    /// warning and the search instruction as an error. A later call of the
+    /// same kind goes on as today.
+    system_changes_seen: Vec<dsh_guard::driver::SystemChange>,
 }
 
 /// A validated `bash` call: everything the run needs after validation,
@@ -227,6 +233,7 @@ impl LocalTools {
             jobs: None,
             images_dir: None,
             protect_dir: None,
+            system_changes_seen: Vec::new(),
         }
     }
 
@@ -1685,6 +1692,36 @@ impl LocalTools {
                     &reason,
                     ApprovalOutcome::Rejected,
                     DecidedBy::Judge("deny.protected-folder".to_string()),
+                )],
+            );
+        }
+        // The first try (piece: stop the first try): a widened bash call
+        // that changes the NVIDIA driver or the kernel is not run, not
+        // judged and not sent to the user the first time its kind appears
+        // in the session: the warning rides back as an error and the agent
+        // must search and explain before asking again. A later call of the
+        // same kind goes on as today.
+        if call.name == "bash"
+            && let ValidatedCall::Bash(plan) = &plan
+            && let Some(change) = dsh_guard::driver::system_change(&plan.command)
+            && !self.system_changes_seen.contains(&change)
+        {
+            self.system_changes_seen.push(change);
+            let reason = escalation::escalation_reason(&mode, &justification);
+            let id = approval_id();
+            let text = format!(
+                "{} Not run. Before you ask again: check what is installed now, search the exact versions in English and in Chinese with --zh, and tell the user in your reply why this is needed and how to undo it. If the user already asked for exactly this, send the same command again.",
+                change.warning()
+            );
+            return (
+                text,
+                true,
+                vec![approval_record(
+                    &id,
+                    call,
+                    &reason,
+                    ApprovalOutcome::Rejected,
+                    DecidedBy::Judge("deny.system-change-first-try".to_string()),
                 )],
             );
         }

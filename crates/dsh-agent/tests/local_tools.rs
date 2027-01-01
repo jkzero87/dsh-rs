@@ -1,7 +1,7 @@
 //! The real `read` and `bash` tools. The tests marked `ignore` need the
 //! systemd user manager and bwrap: run them with `-- --ignored`.
 
-use dsh_agent::agent_loop::{Model, Tools, run_logged};
+use dsh_agent::agent_loop::{ApprovalOutcome, DecidedBy, Model, ToolOutcome, Tools, run_logged};
 use dsh_agent::approval::{Approver, AskOutcome, EscalationAsk};
 use dsh_agent::conversation::Conversation;
 use dsh_agent::local_tools::LocalTools;
@@ -9,9 +9,11 @@ use dsh_agent::session_log::{SessionWriter, WriterOptions};
 use dsh_agent::{Message, RequestHead, ToolCall};
 use dsh_llm::{Block, Turn};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A temp folder that removes itself when the test ends, even on failure.
@@ -1301,4 +1303,90 @@ fn the_session_log_keeps_the_marker_never_the_base64() {
     let log = fs::read_to_string(session.join("session.v4.jsonl")).expect("the log");
     assert!(log.contains("[image: read-"), "the log keeps the marker: {log}");
     assert!(!log.contains("base64"), "the log never carries the base64: {log}");
+}
+
+/// An approver that records every ask it receives and rejects it: the
+/// escalated command never runs, so the first-try tests observe the gate
+/// only — the apt/dkms words in the commands stay text.
+struct RecordingApprover(Rc<RefCell<Vec<String>>>);
+
+impl Approver for RecordingApprover {
+    fn ask(&mut self, ask: &EscalationAsk) -> AskOutcome {
+        self.0.borrow_mut().push(ask.target.to_string());
+        AskOutcome::Rejected
+    }
+}
+
+/// One widened bash call. The `sudo` prefix makes the guard judge defer
+/// (defer.bash.sudo), so the command reaches the approver and never runs.
+fn escalated_bash(tools: &mut LocalTools, command: &str) -> ToolOutcome {
+    tools.call(&ToolCall {
+        id: "call".to_string(),
+        name: "bash".to_string(),
+        arguments: json!({
+            "description": "test",
+            "command": command,
+            "sandbox_permissions": "danger-full-access",
+            "justification": "the test needs the command to run outside the sandbox",
+        })
+        .to_string(),
+    })
+}
+
+const DRIVER_FIRST_TRY_TEXT: &str = "This changes the NVIDIA driver. A local patch of the driver would be lost. Not run. Before you ask again: check what is installed now, search the exact versions in English and in Chinese with --zh, and tell the user in your reply why this is needed and how to undo it. If the user already asked for exactly this, send the same command again.";
+
+#[test]
+fn the_first_driver_change_call_is_refused_with_the_search_instruction() {
+    let dir = workspace("first-try-driver");
+    let asks = Rc::new(RefCell::new(Vec::new()));
+    let mut tools =
+        LocalTools::with_scripted_approver(dir.to_path_buf(), Box::new(RecordingApprover(Rc::clone(&asks))));
+    let outcome = escalated_bash(&mut tools, "sudo apt install -y nvidia-driver-620");
+    assert!(outcome.is_error);
+    assert_eq!(outcome.content, DRIVER_FIRST_TRY_TEXT);
+    assert!(asks.borrow().is_empty(), "the user was not asked");
+    assert_eq!(outcome.approvals.len(), 1);
+    let record = &outcome.approvals[0];
+    assert_eq!(record.tool_name, "bash");
+    assert!(matches!(record.outcome, ApprovalOutcome::Rejected));
+    assert!(matches!(
+        &record.decided_by,
+        DecidedBy::Judge(rule) if rule == "deny.system-change-first-try"
+    ));
+}
+
+#[test]
+fn the_second_driver_change_call_reaches_the_approver() {
+    let dir = workspace("first-try-second");
+    let asks = Rc::new(RefCell::new(Vec::new()));
+    let mut tools =
+        LocalTools::with_scripted_approver(dir.to_path_buf(), Box::new(RecordingApprover(Rc::clone(&asks))));
+    let first = escalated_bash(&mut tools, "sudo apt install -y nvidia-driver-620");
+    assert!(first.is_error);
+    assert!(asks.borrow().is_empty(), "the first call never reached the approver");
+    // The same kind later in the session goes on as today: the judge defers
+    // (sudo) and the approver is asked; the rejecting approver keeps the
+    // command from running.
+    let second = escalated_bash(&mut tools, "sudo apt install -y nvidia-driver-620");
+    assert_eq!(asks.borrow().len(), 1, "the second call reached the approver");
+    assert!(second.is_error);
+    assert_eq!(
+        second.content,
+        "Error: the user rejected escalating this command to \"danger-full-access\"; it stays denied, so stop and explain instead of working around it"
+    );
+}
+
+#[test]
+fn a_plain_escalated_command_is_not_touched_by_the_first_try() {
+    let dir = workspace("first-try-plain");
+    let asks = Rc::new(RefCell::new(Vec::new()));
+    let mut tools =
+        LocalTools::with_scripted_approver(dir.to_path_buf(), Box::new(RecordingApprover(Rc::clone(&asks))));
+    let outcome = escalated_bash(&mut tools, "sudo echo hello");
+    assert_eq!(asks.borrow().len(), 1, "the plain call reached the approver as today");
+    assert!(outcome.is_error);
+    assert_eq!(
+        outcome.content,
+        "Error: the user rejected escalating this command to \"danger-full-access\"; it stays denied, so stop and explain instead of working around it"
+    );
 }
