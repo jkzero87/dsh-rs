@@ -25,7 +25,7 @@ use crate::conversation::{Conversation, ContextParts};
 use crate::compaction::{self, Compactor, Summarizer, UserLedger};
 use crate::live::{OpeningMessage, usage_field};
 use crate::notebook::NOTEBOOK_KIND;
-use crate::repeat::RepeatGuard;
+use crate::repeat::{FailureRepeater, RepeatGuard};
 use crate::{Message, ToolCall};
 
 /// The model side of the loop: one call produces one turn from a request.
@@ -811,6 +811,11 @@ fn run_logged_inner(
     // per turn, started empty; a reminder at a threshold enters after the
     // step's tool results, never between them.
     let mut repeat_guard = RepeatGuard::default();
+    // The failure repeater of this turn: one per turn, started empty. A
+    // failed bash result whose error line keeps coming back under different
+    // commands notes it at count 3 and 6, in the same slot as the repeat
+    // reminder — and when both fire in one step, only the note enters.
+    let mut failure_repeater = FailureRepeater::default();
     let turn = start_turn;
     // The user's newest typed message of the turn (the 2026-12-31
     // incident): the text of the newest opening of kind "user", replaced
@@ -1225,8 +1230,11 @@ fn run_logged_inner(
             compactor.reply_entered(conversation.messages_end(), true);
         }
         // The last repeat reminder this step's calls produce, for the point
-        // after ALL the step's tool results (the 2026-12-23 task).
+        // after ALL the step's tool results (the 2026-12-23 task). The
+        // failure repeater's note waits in the same slot and wins it: when
+        // both fire in one step, only the failure note enters.
         let mut repeat_text: Option<String> = None;
+        let mut failure_text: Option<String> = None;
         match assistant {
             Message::Assistant {
                 content,
@@ -1299,6 +1307,14 @@ fn run_logged_inner(
                         });
                     }
                     log.tool_result(turn, step, &call.id, &outcome.content, outcome.is_error);
+                    // The failure repeater: a bash result that failed with an
+                    // error line that keeps coming back. It never blocks a
+                    // call; its note waits in the repeat slot and wins it.
+                    // Observed here, while the result text still borrows:
+                    // the content moves into the message below.
+                    if let Some(text) = failure_repeater.observe(&call.name, &outcome.content) {
+                        failure_text = Some(text);
+                    }
                     conversation.push(&Message::ToolResult {
                         content: outcome.content,
                         tool_call_id: call.id.clone(),
@@ -1318,7 +1334,9 @@ fn run_logged_inner(
         }
         // The repeat-call reminder (the 2026-12-23 task): entered after ALL
         // the step's tool results, never between them, before the step ends.
-        if let Some(text) = repeat_text {
+        // When the failure repeater fired in the same step, only its note
+        // enters, with the same log kind.
+        if let Some(text) = failure_text.or(repeat_text) {
             conversation.push(&Message::User(text.clone()));
             log.user_message(turn, &text, "repeat-tool-reminder");
         }

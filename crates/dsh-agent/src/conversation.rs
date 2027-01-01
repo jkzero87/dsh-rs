@@ -457,13 +457,15 @@ const USER_CONTENT_PREFIX: &str = "{\"role\":\"user\",\"content\":";
 /// starts with one is a rule, not the user's. The todo reminder starts
 /// with `<system-reminder>` like the runtime context and the agent
 /// instructions do; the repeat reminder carries dsh's two texts; the
+/// failure repeater's note carries its fixed first sentence; the
 /// auto-continue notice carries its one text. The time line is the
 /// `Time sampled while preparing` line.
-const ENGINE_USER_PREFIXES: [&str; 5] = [
+const ENGINE_USER_PREFIXES: [&str; 6] = [
     "<system-reminder>",
     "Time sampled while preparing",
     "You are repeating the exact same tool call",
     "Repeated tool call detected:",
+    "The same failure came back",
     "Your last reply was cut by the token limit",
 ];
 
