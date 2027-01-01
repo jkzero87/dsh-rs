@@ -579,6 +579,54 @@ pub fn has_cjk(text: &str) -> bool {
     text.chars().any(|c| matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF))
 }
 
+/// True when the term carries at least one Latin letter.
+pub fn term_has_latin(term: &str) -> bool {
+    term.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// A word character for the whole-word term match: ASCII letters, digits, underscore.
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// True when `text` contains `term`, any case. A term with Latin letters matches as a
+/// whole word (the characters around it are not word characters); a term without Latin
+/// letters matches as a plain substring.
+pub fn text_contains_term(text: &str, term: &str) -> bool {
+    let term = term.to_lowercase();
+    let text = text.to_lowercase();
+    if !term_has_latin(&term) {
+        return text.contains(&term);
+    }
+    let mut i = 0;
+    while i < text.len() {
+        if text[i..].starts_with(&term) {
+            let end = i + term.len();
+            let before_ok = i == 0 || !is_word_char(text[..i].chars().next_back().unwrap());
+            let after_ok = end >= text.len() || !is_word_char(text[end..].chars().next().unwrap());
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        // advance one whole character, so a multi-byte character is never split
+        i += text[i..].chars().next().unwrap().len_utf8();
+    }
+    false
+}
+
+/// How many of `terms` the title or the snippet contains (see [`text_contains_term`]).
+pub fn matched_terms(title: Option<&str>, snippet: Option<&str>, terms: &[String]) -> usize {
+    let mut text = String::new();
+    if let Some(t) = title {
+        text.push_str(t);
+        text.push(' ');
+    }
+    if let Some(s) = snippet {
+        text.push_str(s);
+    }
+    terms.iter().filter(|t| text_contains_term(&text, t)).count()
+}
+
 // ---------------------------------------------------------------------------
 // Engine definitions: request shape and parser for each chosen engine
 // ────────────────-----------------------------------------------------------
@@ -592,8 +640,8 @@ pub const CHOSEN_ENGINES: [Engine; 4] = [
     Engine::Parallel,
 ];
 
-/// The keyless engines added for the Chinese half of `--zh` (measured 2027-01-01,
-/// scratch/zh-measure): site searches that answer a Chinese query with Chinese pages.
+/// The keyless engines added for the Chinese half of `--zh` (measured 2027-01-01):
+/// site searches that answer a Chinese query with Chinese pages.
 /// Request shapes follow github.com/Aas-ee/open-webSearch (Apache-2.0).
 pub const ZH_ENGINES: [Engine; 2] = [Engine::Csdn, Engine::Juejin];
 

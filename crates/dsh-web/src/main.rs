@@ -21,8 +21,9 @@
 //! is bounded by a 10 s total budget.
 //!
 //! With `--zh`, the Chinese half runs keenable, exa and the keyless Chinese site searches
-//! (csdn, juejin) at the same time; its list leaves out the pages the English list shows and
-//! puts the pages with Chinese text first.
+//! (csdn, juejin) at the same time; its list leaves out the pages the English list shows,
+//! drops a csdn or juejin page no query term supports, and orders the list by how many
+//! terms match (Chinese pages first on a tie).
 
 use std::io::Read;
 use std::process::ExitCode;
@@ -32,7 +33,10 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use url::Url;
 
-use dsh_web::search::{cap_chars, has_cjk, merge_results, normalize_url, Engine, WebResult, ZH_ENGINES};
+use dsh_web::search::{
+    cap_chars, has_cjk, matched_terms, merge_results, normalize_url, term_has_latin, Engine,
+    WebResult, ZH_ENGINES,
+};
 use dsh_web::Mode;
 
 type Resp = ureq::http::Response<ureq::Body>;
@@ -246,10 +250,13 @@ fn fetch_engine(
     }
 }
 
-/// One language's search: the engines it asked, the lists that answered, the time.
+/// One language's search: the engines it asked, the lists that answered (each with the
+/// engine that answered it), the time.
 struct LangRun {
     outcomes: Vec<EngineOutcome>,
     lists: Vec<Vec<WebResult>>,
+    /// The engine of each list in `lists` (parallel index).
+    list_engines: Vec<Engine>,
     elapsed: Duration,
 }
 
@@ -296,10 +303,14 @@ fn gather(
         }
     });
 
-    let mut lists: Vec<Vec<WebResult>> = outcomes
-        .iter()
-        .filter_map(|o| o.result.as_ref().ok().cloned())
-        .collect();
+    let mut lists: Vec<Vec<WebResult>> = Vec::new();
+    let mut list_engines: Vec<Engine> = Vec::new();
+    for outcome in &outcomes {
+        if let Ok(list) = outcome.result.as_ref() {
+            lists.push(list.clone());
+            list_engines.push(outcome.engine);
+        }
+    }
 
     // Phase 2: if fewer than two lists answered, ask the fallback engines one at a time
     // until two engines have results or the list ends.
@@ -316,6 +327,7 @@ fn gather(
                 && !list.is_empty()
             {
                 lists.push(list.clone());
+                list_engines.push(outcome.engine);
             }
             outcomes.push(outcome);
         }
@@ -324,6 +336,7 @@ fn gather(
     LangRun {
         outcomes,
         lists,
+        list_engines,
         elapsed: started.elapsed(),
     }
 }
@@ -380,7 +393,7 @@ fn search_bilingual(
             zh.join().expect("chinese search thread"),
         )
     });
-    print!("{}", render_bilingual(&en, &zh, max_results));
+    print!("{}", render_bilingual(&en, &zh, query_zh, max_results));
     if !en.lists.is_empty() || !zh.lists.is_empty() {
         return Ok(());
     }
@@ -399,12 +412,12 @@ fn search_bilingual(
 }
 
 /// The whole stdout of a `--zh` search, as text: the tests check it without a terminal.
-/// The Chinese list leaves out every page the English list shows and puts the pages
-/// with Chinese text first.
-fn render_bilingual(en: &LangRun, zh: &LangRun, max_results: usize) -> String {
+/// The Chinese list leaves out every page the English list shows, drops the csdn and juejin
+/// pages no query term supports, and orders the list by how many terms match.
+fn render_bilingual(en: &LangRun, zh: &LangRun, query_zh: &str, max_results: usize) -> String {
     let mut out = render_lang("English", en, max_results);
     out.push('\n');
-    out.push_str(&render_lang_zh("Chinese", zh, en, max_results));
+    out.push_str(&render_lang_zh("Chinese", zh, en, query_zh, max_results));
     out
 }
 
@@ -417,43 +430,92 @@ fn en_shown_urls(en: &LangRun, max_results: usize) -> std::collections::HashSet<
         .collect()
 }
 
-/// The Chinese list: merged, minus the pages the English list shows, pages with Chinese
-/// text first (each group keeps the merged order), at most `max_results`.
-fn zh_list(zh: &LangRun, exclude: &std::collections::HashSet<String>, max_results: usize) -> Vec<dsh_web::search::MergedResult> {
-    let merged = merge_results(&zh.lists);
-    let kept: Vec<_> = merged
-        .into_iter()
-        .filter(|m| !exclude.contains(&normalize_url(&m.url).unwrap_or_default()))
-        .collect();
-    let mut zh_first = Vec::new();
-    let mut rest = Vec::new();
-    for m in kept {
-        let is_zh = m
-            .title
-            .as_deref()
-            .is_some_and(has_cjk)
-            || m.snippet.as_deref().is_some_and(has_cjk);
-        if is_zh {
-            zh_first.push(m);
-        } else {
-            rest.push(m);
+/// The Chinese list: merged, minus the pages the English list shows, minus the csdn and
+/// juejin pages no query term supports (the keenable and exa pages stay: they rank by
+/// meaning), ordered by how many terms match (most first; on a tie the pages with Chinese
+/// text go first, then the merged order), at most `max_results` — few when few remain,
+/// never filled. Returns the shown pages and how many the term filter dropped.
+fn zh_list(
+    zh: &LangRun,
+    query_zh: &str,
+    exclude: &std::collections::HashSet<String>,
+    max_results: usize,
+) -> (Vec<dsh_web::search::MergedResult>, usize) {
+    let terms: Vec<String> = query_zh.split_whitespace().map(String::from).collect();
+    let latin: Vec<String> = terms.iter().filter(|t| term_has_latin(t)).cloned().collect();
+    // The pages the Chinese site searches gave, and the ones keenable and exa gave.
+    let mut site_urls = std::collections::HashSet::new();
+    let mut general_urls = std::collections::HashSet::new();
+    for (list, engine) in zh.lists.iter().zip(zh.list_engines.iter()) {
+        let target = match engine {
+            Engine::Csdn | Engine::Juejin => &mut site_urls,
+            _ => &mut general_urls,
+        };
+        for item in list {
+            if let Some(key) = normalize_url(&item.url) {
+                target.insert(key);
+            }
         }
     }
-    zh_first.extend(rest);
-    zh_first.into_iter().take(max_results).collect()
+    let merged = merge_results(&zh.lists);
+    struct Candidate {
+        m: dsh_web::search::MergedResult,
+        matches: usize,
+        zh: bool,
+    }
+    let mut kept = Vec::new();
+    let mut dropped = 0;
+    for m in merged {
+        let key = normalize_url(&m.url).unwrap_or_default();
+        if exclude.contains(&key) {
+            continue;
+        }
+        let title = m.title.as_deref();
+        let snippet = m.snippet.as_deref();
+        let matches = matched_terms(title, snippet, &terms);
+        let site_only = site_urls.contains(&key) && !general_urls.contains(&key);
+        if site_only {
+            // kept only when it matches a term with Latin letters; with no such term in
+            // the query, when it matches at least one term
+            let ok = if latin.is_empty() {
+                matches > 0
+            } else {
+                matched_terms(title, snippet, &latin) > 0
+            };
+            if !ok {
+                dropped += 1;
+                continue;
+            }
+        }
+        let is_zh = title.is_some_and(has_cjk) || snippet.is_some_and(has_cjk);
+        kept.push(Candidate { m, matches, zh: is_zh });
+    }
+    // stable: equal keys keep the merged order
+    kept.sort_by(|a, b| b.matches.cmp(&a.matches).then(b.zh.cmp(&a.zh)));
+    let shown = kept.into_iter().take(max_results).map(|c| c.m).collect();
+    (shown, dropped)
 }
 
 /// One language's block, Chinese version: the list goes through [`zh_list`], the rest is
-/// [`render_lang`].
-fn render_lang_zh(title: &str, run: &LangRun, en: &LangRun, max_results: usize) -> String {
+/// [`render_lang`]; when the term filter dropped pages, the `[web_search]` line says how
+/// many.
+fn render_lang_zh(title: &str, run: &LangRun, en: &LangRun, query_zh: &str, max_results: usize) -> String {
     let mut out = format!("{title}\n");
+    let mut dropped = 0;
     if run.lists.is_empty() {
         out.push_str(&format!("{title} search failed: {}\n", lang_failure(run)));
     } else {
-        let shown = zh_list(run, &en_shown_urls(en, max_results), max_results);
+        let (shown, n) = zh_list(run, query_zh, &en_shown_urls(en, max_results), max_results);
+        dropped = n;
         out.push_str(&results_text(&shown));
     }
-    out.push_str(&last_line_text(&run.outcomes, run.elapsed));
+    let line = last_line_text(&run.outcomes, run.elapsed);
+    let line = if dropped > 0 {
+        format!("{}; dropped as unrelated: {dropped}\n", line.trim_end_matches('\n'))
+    } else {
+        line
+    };
+    out.push_str(&line);
     out
 }
 
@@ -771,6 +833,7 @@ mod tests {
         LangRun {
             outcomes: vec![ok(Engine::Keenable, vec![res("English page", "https://en.example/a")])],
             lists: vec![vec![res("English page", "https://en.example/a")]],
+            list_engines: vec![Engine::Keenable],
             elapsed: Duration::from_secs(1),
         }
     }
@@ -779,13 +842,14 @@ mod tests {
         LangRun {
             outcomes: vec![ok(Engine::Exa, vec![res("中文页面", "https://zh.example/b")])],
             lists: vec![vec![res("中文页面", "https://zh.example/b")]],
+            list_engines: vec![Engine::Exa],
             elapsed: Duration::from_millis(500),
         }
     }
 
     #[test]
     fn zh_prints_both_lists_with_their_own_web_search_line() {
-        let text = render_bilingual(&english_run(), &chinese_run(), 8);
+        let text = render_bilingual(&english_run(), &chinese_run(), "查询", 8);
         assert_eq!(
             text,
             "English\n\
@@ -807,9 +871,10 @@ mod tests {
         let failed = LangRun {
             outcomes: vec![bad(Engine::Keenable, "HTTP 503"), bad(Engine::Exa, "HTTP 503")],
             lists: vec![],
+            list_engines: vec![],
             elapsed: Duration::from_millis(900),
         };
-        let text = render_bilingual(&english_run(), &failed, 8);
+        let text = render_bilingual(&english_run(), &failed, "查询", 8);
         // the English list is still printed, with its own [web_search] line …
         assert!(
             text.contains("English\n1. English page\n   https://en.example/a\n\n[web_search] engines used: keenable; engines failed: none; time: 1.00s"),
@@ -830,16 +895,20 @@ mod tests {
                 res("English page in the zh run", "https://zh.example/e"),
                 res("中文页面", "https://zh.example/b"),
             ]],
+            list_engines: vec![Engine::Exa],
             elapsed: Duration::from_millis(400),
         }
     }
 
     #[test]
     fn zh_list_puts_chinese_pages_first() {
+        // query "页面": 中文页面 matches it (1 term), the English page does not (0);
+        // the page with more matching terms goes first.
         let en = english_run();
-        let shown = zh_list(&chinese_mixed_run(), &en_shown_urls(&en, 8), 8);
+        let (shown, dropped) = zh_list(&chinese_mixed_run(), "页面", &en_shown_urls(&en, 8), 8);
         let urls: Vec<_> = shown.iter().map(|m| m.url.as_str()).collect();
         assert_eq!(urls, ["https://zh.example/b", "https://zh.example/e"]);
+        assert_eq!(dropped, 0);
     }
 
     #[test]
@@ -852,11 +921,13 @@ mod tests {
                 res("Dup", "https://www.en.example/a/"),
                 res("中文页面", "https://zh.example/b"),
             ]],
+            list_engines: vec![Engine::Exa],
             elapsed: Duration::from_millis(400),
         };
-        let shown = zh_list(&zh, &en_shown_urls(&english_run(), 8), 8);
+        let (shown, dropped) = zh_list(&zh, "中文", &en_shown_urls(&english_run(), 8), 8);
         let urls: Vec<_> = shown.iter().map(|m| m.url.as_str()).collect();
         assert_eq!(urls, ["https://zh.example/b"]);
+        assert_eq!(dropped, 0);
     }
 
     #[test]
@@ -869,9 +940,10 @@ mod tests {
                 bad(Engine::Csdn, "HTTP 403"),
             ],
             lists: vec![vec![res("中文页面", "https://zh.example/b")]],
+            list_engines: vec![Engine::Exa],
             elapsed: Duration::from_millis(800),
         };
-        let text = render_bilingual(&english_run(), &zh, 8);
+        let text = render_bilingual(&english_run(), &zh, "中文", 8);
         assert!(text.contains("Chinese\n1. 中文页面\n   https://zh.example/b"), "{text}");
         assert!(text.contains("engines failed: csdn (HTTP 403)"), "{text}");
     }
@@ -881,10 +953,111 @@ mod tests {
         let empty = LangRun {
             outcomes: vec![ok(Engine::Keenable, vec![])],
             lists: vec![],
+            list_engines: vec![],
             elapsed: Duration::from_millis(300),
         };
-        let text = render_bilingual(&english_run(), &empty, 8);
+        let text = render_bilingual(&english_run(), &empty, "查询", 8);
         assert!(text.contains("Chinese search failed: engines answered but found nothing"), "{text}");
         assert!(text.contains("English\n1. English page"), "{text}");
+    }
+
+    // -----------------------------------------------------------------------
+    // The query-term rule: a csdn or juejin page stays only when a query term
+    // supports it; the list is ordered by how many terms match.
+    // -----------------------------------------------------------------------
+
+    const Q1: &str = "gpui wayland 剪贴板 粘贴 无效";
+
+    /// A Chinese run of the q1 shape: a csdn page that matches only the Chinese term
+    /// 粘贴 (filler), a juejin page that matches gpui + wayland, and a keenable page
+    /// that matches nothing at all.
+    fn q1_mixed_run() -> LangRun {
+        LangRun {
+            outcomes: vec![],
+            lists: vec![
+                vec![res("Vue 实现粘贴复制功能", "https://csdn.example/vue")],
+                vec![res("wayland 下 gpui 粘贴无效", "https://juejin.example/gpui")],
+                vec![res("普通页面", "https://en.example/c")],
+            ],
+            list_engines: vec![Engine::Csdn, Engine::Juejin, Engine::Keenable],
+            elapsed: Duration::from_millis(400),
+        }
+    }
+
+    #[test]
+    fn zh_list_drops_a_site_page_with_no_latin_term_of_the_query() {
+        let en = english_run();
+        let (shown, dropped) = zh_list(&q1_mixed_run(), Q1, &en_shown_urls(&en, 8), 8);
+        let urls: Vec<_> = shown.iter().map(|m| m.url.as_str()).collect();
+        // the csdn filler (no Latin term) is dropped; the keenable page stays whatever
+        // it is; the juejin page (4 matching terms) goes first
+        assert_eq!(urls, ["https://juejin.example/gpui", "https://en.example/c"]);
+        assert_eq!(dropped, 1);
+    }
+
+    #[test]
+    fn zh_line_says_how_many_pages_the_filter_dropped() {
+        let text = render_bilingual(&english_run(), &q1_mixed_run(), Q1, 8);
+        assert!(text.contains("dropped as unrelated: 1"), "{text}");
+        // a run that drops nothing keeps the line as it was
+        let text2 = render_bilingual(&english_run(), &chinese_run(), "中文", 8);
+        assert!(!text2.contains("dropped as unrelated"), "{text2}");
+    }
+
+    #[test]
+    fn zh_list_puts_more_matching_terms_first_even_in_english() {
+        // "GPUI Wayland paste fix" matches 2 terms, "中文剪贴板工具" matches 1:
+        // the English page goes first even though the other has Chinese text.
+        let zh = LangRun {
+            outcomes: vec![],
+            lists: vec![
+                vec![res("GPUI Wayland paste fix", "https://csdn.example/g")],
+                vec![res("中文剪贴板工具", "https://zh.example/c")],
+            ],
+            list_engines: vec![Engine::Csdn, Engine::Exa],
+            elapsed: Duration::from_millis(400),
+        };
+        let (shown, dropped) = zh_list(&zh, "gpui wayland 剪贴板", &std::collections::HashSet::new(), 8);
+        let urls: Vec<_> = shown.iter().map(|m| m.url.as_str()).collect();
+        assert_eq!(urls, ["https://csdn.example/g", "https://zh.example/c"]);
+        assert_eq!(dropped, 0);
+    }
+
+    #[test]
+    fn zh_list_tie_puts_chinese_pages_first() {
+        // both pages match "gpui wayland" (2 terms): the Chinese page goes first,
+        // even though the English page came first in the merged order.
+        let zh = LangRun {
+            outcomes: vec![],
+            lists: vec![vec![
+                res("gpui wayland", "https://en.example/e"),
+                res("gpui wayland 指南", "https://zh.example/c"),
+            ]],
+            list_engines: vec![Engine::Exa],
+            elapsed: Duration::from_millis(400),
+        };
+        let (shown, dropped) = zh_list(&zh, "gpui wayland", &std::collections::HashSet::new(), 8);
+        let urls: Vec<_> = shown.iter().map(|m| m.url.as_str()).collect();
+        assert_eq!(urls, ["https://zh.example/c", "https://en.example/e"]);
+        assert_eq!(dropped, 0);
+    }
+
+    #[test]
+    fn zh_list_with_only_chinese_terms_keeps_site_pages_matching_one_term() {
+        // no Latin term in the query: a site page stays only when it matches at
+        // least one term.
+        let zh = LangRun {
+            outcomes: vec![],
+            lists: vec![
+                vec![res("剪贴板工具大全", "https://csdn.example/a")],
+                vec![res("完全无关的页面", "https://juejin.example/b")],
+            ],
+            list_engines: vec![Engine::Csdn, Engine::Juejin],
+            elapsed: Duration::from_millis(400),
+        };
+        let (shown, dropped) = zh_list(&zh, "剪贴板 粘贴 无效", &std::collections::HashSet::new(), 8);
+        let urls: Vec<_> = shown.iter().map(|m| m.url.as_str()).collect();
+        assert_eq!(urls, ["https://csdn.example/a"]);
+        assert_eq!(dropped, 1);
     }
 }
