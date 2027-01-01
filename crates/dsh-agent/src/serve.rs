@@ -4739,6 +4739,14 @@ fn run_turn(
         .with_fold_edits(config.fold_edits)
         .with_cards(config.cards)
         .with_notes(config.notes);
+    // 2026-12-31: the session's last priced basis prices the turn's first
+    // check — a session of 220,598 tokens continued on a 131,072-window
+    // engine and the fresh compactor had no basis, so the first request of
+    // the turn went out uncompacted. A reopened session leaves none: the
+    // byte fallback prices that first check (compaction.rs).
+    if let Some(basis) = runtime.last_basis {
+        compactor = compactor.with_basis(basis);
+    }
     // The 2026-12-26 task: the automatic summary is the compaction phase
     // of the pulse, like the on-demand one.
     let mut summarizer = PulseSummarizer {

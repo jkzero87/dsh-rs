@@ -4077,6 +4077,220 @@ fn resume_after_compaction_replays_the_checkpoint_and_the_next_request_matches()
     );
 }
 
+/// 2026-12-31 (incident A): a session whose last priced basis is over the
+/// trigger of a smaller window — built on a 262,144 engine, continued on a
+/// 131,072 one — compacts before its first request: the turn's compactor
+/// takes the session's last basis, the turn's first check prices with it
+/// (the fresh compactor had no basis, so the first request went out
+/// uncompacted), and the summary lands before the request goes out.
+#[test]
+fn a_basis_over_the_smaller_windows_trigger_compacts_before_the_first_request() {
+    let dir = workspace("serve-basis-smaller-window");
+    let sessions_root = dir.join("sessions");
+    let big = format!("{}{}\n", "x".repeat(20_000), "tail");
+    fs::write(dir.join("big1.txt"), &big).expect("big1.txt");
+    fs::write(dir.join("big2.txt"), &big).expect("big2.txt");
+    // The engine's answer changes between the turns: 262,144 for the first
+    // (trigger 238,592 — the 220,000 basis stays under it), 131,072 for the
+    // second (trigger 107,520 — the basis is over it).
+    let calls = Arc::new(AtomicUsize::new(0));
+    let engine_lookup: Arc<dyn Fn() -> Option<EngineListing> + Send + Sync> =
+        Arc::new(move || {
+            let context = match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Some(262_144u64),
+                _ => Some(131_072),
+            };
+            Some(EngineListing {
+                model: "qwen4-35b-a3b-nvfp4".to_string(),
+                context,
+            })
+        });
+    let small = json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15});
+    let priced = json!({"inputTokens": 220_000, "outputTokens": 5, "totalTokens": 220_005});
+    let script = Arc::new(Mutex::new(VecDeque::from(vec![
+        read_big_turn("big1.txt", "call-read-1", small.clone()),
+        read_big_turn("big2.txt", "call-read-2", small.clone()),
+        usage_turn(vec![Block::Text("both read".to_string())], priced, "stop"),
+        usage_turn(vec![Block::Text("second done".to_string())], small, "stop"),
+    ])));
+    let factory_script = Arc::clone(&script);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let factory_requests = Arc::clone(&requests);
+    let model = ModelServer::spawn(vec![SseScript {
+        chunks: vec![
+            text_chunk("Progress: two big files were read."),
+            final_chunk("stop"),
+            SSE_DONE.to_string(),
+        ],
+        hold: false,
+    }]);
+    let mut server = spawn_with_factory_and_lookup(
+        model.base_url.clone(),
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&factory_script),
+                requests: Arc::clone(&factory_requests),
+            }) as Box<dyn Model>
+        }),
+        requests,
+        Arc::new(AtomicBool::new(false)),
+        sessions_root,
+        dsh_agent::compaction::DEFAULT_COMPACT_AT,
+        // The trigger follows the engine's window (2026-12-29).
+        false,
+        dsh_agent::live::default_retry_delays(),
+        None,
+        Some(engine_lookup),
+    );
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 1, "s1", "one");
+    wait(&server, 2, "s1");
+    collect_until_idle(&server, "s1");
+    prompt(&server, 3, "s1", "two");
+    wait(&server, 4, "s1");
+    collect_until_idle(&server, "s1");
+
+    // Turn one stayed under its trigger: none of its requests carries a
+    // checkpoint. Turn two's first request does: the basis (220,000) is
+    // over the 107,520 trigger, so the turn compacted before sending.
+    let reqs = server.request_log();
+    assert_eq!(reqs.len(), 4, "three requests in turn one, one in turn two");
+    for (index, request) in reqs.iter().take(3).enumerate() {
+        assert!(
+            !request.contains(dsh_agent::compaction::CHECKPOINT_PREAMBLE),
+            "turn one's request {index} stayed uncompacted"
+        );
+    }
+    assert!(
+        reqs[3].contains(dsh_agent::compaction::CHECKPOINT_PREAMBLE),
+        "turn two's first request carries the checkpoint: {}",
+        &reqs[3][..400.min(reqs[3].len())]
+    );
+    assert_eq!(
+        model.connection_count(),
+        1,
+        "exactly one summary call reached the SSE server"
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+/// 2026-12-31 (incident A, reopened shape): a resumed session carries no
+/// basis — its first check prices by the byte fallback, and a conversation
+/// over the fallback trigger compacts before its first request.
+#[test]
+fn a_reopened_session_without_a_basis_compacts_before_its_first_request() {
+    let dir = workspace("serve-reopened-no-basis");
+    let root_a = dir.join("sessions");
+    // 24 lines of 1800 chars: the read tool's per-line cap keeps them all,
+    // one read result carries ~43k chars.
+    let big_line = "x".repeat(1800);
+    let big = format!(
+        "{}\n",
+        std::iter::repeat_n(big_line.as_str(), 24)
+            .collect::<Vec<&str>>()
+            .join("\n")
+    );
+    fs::write(dir.join("big1.txt"), &big).expect("big1.txt");
+    fs::write(dir.join("big2.txt"), &big).expect("big2.txt");
+    let compact_at = 2400u64;
+    let small = json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15});
+
+    // A: one prompt, two big reads, a small reply — the basis stays tiny,
+    // so A's run compacts nothing and the log is a plain conversation.
+    let model_a = ModelServer::spawn(vec![]);
+    let requests_a = Arc::new(Mutex::new(Vec::new()));
+    let factory_a = {
+        let script = Arc::new(Mutex::new(VecDeque::from(vec![
+            read_big_turn("big1.txt", "call-read-1", small.clone()),
+            read_big_turn("big2.txt", "call-read-2", small.clone()),
+            usage_turn(vec![Block::Text("both read".to_string())], small, "stop"),
+        ])));
+        let requests = Arc::clone(&requests_a);
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&script),
+                requests: Arc::clone(&requests),
+            }) as Box<dyn Model>
+        }) as Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>
+    };
+    let mut server_a = spawn_with_factory(
+        model_a.base_url.clone(),
+        factory_a,
+        requests_a,
+        Arc::new(AtomicBool::new(false)),
+        root_a.clone(),
+        compact_at,
+        vec![Duration::from_millis(5); 5],
+        None,
+    );
+    initialize(&mut server_a, &dir, false);
+    prompt(&server_a, 1, "s1", "one");
+    wait(&server_a, 2, "s1");
+    collect_until_idle(&server_a, "s1");
+    server_a.close_stdin();
+    server_a.join();
+    drop(model_a);
+    let id_a = only_session_id(&root_a);
+
+    // B resumes A's log: no basis, and the fallback estimate of the
+    // ~43 KB conversation (~10,900 tokens) is over the 2,400 trigger — the
+    // first request carries a checkpoint, and one summary call ran.
+    let model_b = ModelServer::spawn(vec![SseScript {
+        chunks: vec![
+            text_chunk("Progress: two big files were read."),
+            final_chunk("stop"),
+            SSE_DONE.to_string(),
+        ],
+        hold: false,
+    }]);
+    let requests_b = Arc::new(Mutex::new(Vec::new()));
+    let factory_b = {
+        let script = Arc::new(Mutex::new(VecDeque::from(vec![text_turn(
+            "second-b",
+        )])));
+        let requests = Arc::clone(&requests_b);
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&script),
+                requests: Arc::clone(&requests),
+            }) as Box<dyn Model>
+        }) as Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>
+    };
+    let mut server_b = spawn_with_factory(
+        model_b.base_url.clone(),
+        factory_b,
+        requests_b,
+        Arc::new(AtomicBool::new(false)),
+        root_a.clone(),
+        compact_at,
+        vec![Duration::from_millis(5); 5],
+        None,
+    );
+    initialize(&mut server_b, &dir, false);
+    let frame = resume(&server_b, 1, &id_a);
+    assert_eq!(frame["result"], json!({}), "the resume answers {{}}: {frame}");
+    prompt(&server_b, 2, &id_a, "two");
+    wait(&server_b, 3, &id_a);
+    drain_until_response(&server_b, 3);
+    let req_b = server_b.request_log();
+    assert_eq!(req_b.len(), 1, "B sent one model request: {req_b:#?}");
+    assert!(
+        req_b[0].contains(dsh_agent::compaction::CHECKPOINT_PREAMBLE),
+        "the reopened session compacted before its first request: {}",
+        &req_b[0][..400.min(req_b[0].len())]
+    );
+    assert_eq!(
+        model_b.connection_count(),
+        1,
+        "exactly one summary call reached the SSE server"
+    );
+    server_b.close_stdin();
+    server_b.join();
+}
+
 #[test]
 fn a_resumed_session_after_an_interrupted_turn_sends_the_same_request_as_the_original_process() {
     // One workspace, three servers. A interrupts its first prompt mid-call
@@ -6835,13 +7049,18 @@ fn resume_after_pruning_replays_the_pruned_results_and_the_next_request_matches(
             }) as Box<dyn Model>
         }) as Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>
     };
+    // B's trigger sits above the byte-fallback estimate of the resumed
+    // conversation (~13.5k tokens for ~54k bytes, 2026-12-31: a reopened
+    // session's first check prices by the fallback and at the shared 2,400
+    // trigger B would compact before its first request): this test checks
+    // the replay's bytes, not a compaction decision.
     let mut server_b = spawn_with_factory(
         model_b.base_url.clone(),
         factory_b,
         Arc::clone(&requests_b),
         Arc::clone(&interrupted_b),
         root_a.clone(),
-        compact_at,
+        100_000,
         vec![Duration::from_millis(5); 5],
         None,
     );

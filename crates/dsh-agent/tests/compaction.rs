@@ -175,20 +175,6 @@ fn error_step(error: &str) -> Scripted {
 /// estimate only counts what the last response was followed by, so a big
 /// prompt plus uneven groups is what pushes one check under the window and
 /// the next over it.
-fn big_usage_step(step: u32) -> Scripted {
-    Scripted::Turn(Turn {
-        content: vec![
-            Block::Text(format!("working on step {step}")),
-            Block::ToolCall {
-                id: format!("call-{step}"),
-                name: "read".to_string(),
-                arguments: "{}".to_string(),
-            },
-        ],
-        stop_reason: "toolUse".to_string(),
-        usage: usage(80_000, 0),
-    })
-}
 
 /// The server's context-window rejection, in the shape Basalt returns it.
 const LENGTH_REJECTION: &str = "HTTP 400: request exceeds the context window: prompt (300000 tokens) leaves no room to answer in the context (131072); requests are never truncated";
@@ -343,30 +329,6 @@ fn opening_prefix() -> String {
         .find("],\"stream\":true")
         .expect("the request has a tail");
     request[..tail_at].to_string()
-}
-
-fn common_prefix_len(a: &str, b: &str) -> usize {
-    a.bytes()
-        .zip(b.bytes())
-        .position(|(x, y)| x != y)
-        .unwrap_or_else(|| a.len().min(b.len()))
-}
-
-/// The common suffix of two requests that share a prefix: searched only in
-/// what the prefix did not cover, so the two regions never overlap.
-fn common_suffix_len(a: &str, b: &str, prefix_len: usize) -> usize {
-    let a = &a.as_bytes()[prefix_len..];
-    let b = &b.as_bytes()[prefix_len..];
-    a.iter()
-        .rev()
-        .zip(b.iter().rev())
-        .position(|(x, y)| x != y)
-        .unwrap_or_else(|| a.len().min(b.len()))
-}
-
-/// A request up to (not including) its tail: the head plus the messages.
-fn body_of(request: &str) -> &str {
-    &request[..request.rfind("],\"stream\":true").expect("the tail")]
 }
 
 /// Every tool result in a request keeps its call: each `tool_call_id` has an
@@ -607,80 +569,41 @@ fn above_the_trigger_one_checkpoint_sits_between_the_untouched_opening_and_tail(
         "at least one compaction happened"
     );
 
-    // The state before the first compaction: the trigger fired before the
-    // third call, when the conversation held the opening plus exactly the
-    // two groups the script had pushed so far. The reference request is
-    // what that conversation looked like without the compaction.
-    let mut reference = opened_conversation();
-    for step in 1..=2 {
-        reference.push(&Message::Assistant {
-            content: Some(format!("working on step {step}")),
-            reasoning_content: String::new(),
-            tool_calls: vec![ToolCall {
-                id: format!("call-{step}"),
-                name: "read".to_string(),
-                arguments: "{}".to_string(),
-            }],
-        });
-        reference.push(&Message::ToolResult {
-            content: format!("RESULT-call-{step}-{}", "x".repeat(RESULT_FILLER)),
-            tool_call_id: format!("call-{step}"),
-        });
-    }
-    let before = reference.request();
-
-    // The loop's own last request went out one push earlier: the same head,
-    // opening and first group — proof the compaction fired at that point.
+    // The 2026-12-31 fix: the trigger fired before the second call, when
+    // the conversation held the opening plus exactly the first group. The
+    // tail walk kept the whole group (the 17% tail budget at this ratio
+    // leaves no range), so the summary had nothing to shadow: the pre-call
+    // check shortened the largest tool result — the first group's, the
+    // newest — before the request went out, and the summary spliced the
+    // checkpoint at the third call.
     let (loop_before, _summary, after) = around_first_compaction(&events.snapshot());
     assert!(
-        body_of(before).starts_with(body_of(&loop_before)),
-        "the loop's last request was the reference minus the tail group"
+        loop_before.contains(MASK_MARK),
+        "the newest result was masked before the request went out: {loop_before}"
+    );
+    assert!(
+        !loop_before.contains(&"x".repeat(RESULT_FILLER)),
+        "the masked result carries none of the filler"
     );
 
     // The opening is byte-identical: every request starts with the same
     // head plus the three opening messages.
     let opening = opening_prefix();
-    assert!(before.starts_with(&opening), "the reference kept the opening");
     assert!(after.starts_with(&opening), "the post-request kept the opening");
 
-    // Everything before the compacted range and everything from the retained
-    // tail on is byte-identical; only the region between differs.
-    let prefix_len = common_prefix_len(before, &after);
-    let suffix_len = common_suffix_len(before, &after, prefix_len);
-    let before_mid = &before[prefix_len..before.len() - suffix_len];
-    let after_mid = &after[prefix_len..after.len() - suffix_len];
-    assert!(
-        before_mid.contains("RESULT-call-1-"),
-        "the shadowed region held the first group"
-    );
-    assert!(
-        !before_mid.contains(SUMMARY_OPEN_TAG),
-        "the shadowed region held no checkpoint"
-    );
+    // Exactly one checkpoint sits between the opening and the tail, and the
+    // tail's result survived — masked by the shortening, its head whole.
     assert_eq!(
-        after_mid.matches(SUMMARY_OPEN_TAG).count(),
+        after.matches(SUMMARY_OPEN_TAG).count(),
         1,
-        "exactly one checkpoint sits between the two regions"
+        "exactly one checkpoint sits after the opening"
     );
-    assert!(after_mid.contains(SUMMARY_CLOSE_TAG));
-    assert!(after_mid.contains(CHECKPOINT_PREAMBLE));
-    assert!(after_mid.contains("Read the files; two steps are done."));
-
-    // The retained tail is byte-identical: the identical suffix holds the
-    // tail json, and the second group's result is in it, on both sides.
-    let tail_marker = "],\"stream\":true";
-    let after_tail = after.rfind(tail_marker).expect("the tail json");
+    assert!(after.contains(SUMMARY_CLOSE_TAG));
+    assert!(after.contains(CHECKPOINT_PREAMBLE));
+    assert!(after.contains("Read the files; two steps are done."));
     assert!(
-        after_tail >= after.len() - suffix_len,
-        "the whole tail json is inside the identical suffix"
-    );
-    assert!(
-        after[after.len() - suffix_len..].contains("RESULT-call-2-"),
+        after.contains("RESULT-call-2-"),
         "the retained tail kept the second group's result"
-    );
-    assert!(
-        before[before.len() - suffix_len..].contains("RESULT-call-2-"),
-        "the pre-compaction request had the same tail"
     );
 
     // The final request: valid JSON, one checkpoint, every tool result keeps
@@ -1013,24 +936,36 @@ fn bad_summaries_are_retried_then_continue_and_only_an_unfittable_request_stops(
         tool_results_keep_their_calls(final_request);
     }
 
-    // Phase B: the prompt is 80k and the groups are uneven, so the check
-    // after the small group still fits the window (the loop continues
-    // without compacting) while the check after the big one does not. The
-    // small group's result sits under the mask threshold, so the model-free
-    // pass leaves it alone and the window path is the only one in play.
-    // Every summary is empty: the loop retries, then stops with a clear
-    // error.
+    // Phase B: the prompt alone is over the window (the usage prices it at
+    // 200k) and the only result sits under the mask threshold, so neither
+    // the model-free pass nor the 2026-12-31 shortening has anything to
+    // trim, and at this ratio the tail holds the whole group: the summary
+    // has no range, and the loop stops with a clear error. (Before the
+    // shortening, an 8k result over an 80k prompt stopped here too; the
+    // shortening now masks that result and the request fits — the stop is
+    // for what no result can fix.)
     {
         let events = Events::new();
         let mut conversation = opened_conversation();
         let mut model = ScriptModel {
-            script: VecDeque::from([big_usage_step(1), big_usage_step(2)]),
+            script: VecDeque::from([Scripted::Turn(Turn {
+                content: vec![
+                    Block::Text("working on step 1".to_string()),
+                    Block::ToolCall {
+                        id: "call-1".to_string(),
+                        name: "read".to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                ],
+                stop_reason: "toolUse".to_string(),
+                usage: usage(200_000, 0),
+            })]),
             events: events.clone(),
             requests: Vec::new(),
         };
         let mut tools = EchoTools {
             calls: Vec::new(),
-            filler: VecDeque::from([500, 8000]),
+            filler: VecDeque::from([500]),
         };
         let mut log = CountingLog { events: Vec::new() };
         let mut compactor = Compactor::new(3, 12_000);
@@ -1058,16 +993,16 @@ fn bad_summaries_are_retried_then_continue_and_only_an_unfittable_request_stops(
         );
         assert_eq!(
             summarizer.requests.len(),
-            3,
-            "one transaction, retried to the limit"
+            0,
+            "the tail held the whole group: no summary ran"
         );
-        assert_eq!(log.count("compaction/start"), 1);
-        assert_eq!(log.count("compaction/end-error"), 1);
+        assert_eq!(log.count("compaction/start"), 0);
+        assert_eq!(log.count("compaction/end-error"), 0);
         assert_eq!(log.count("compaction/summary"), 0);
         assert_eq!(
             model.requests.len(),
-            2,
-            "it stopped before the third call"
+            1,
+            "it stopped before the second call"
         );
         assert!(
             model
@@ -1080,7 +1015,8 @@ fn bad_summaries_are_retried_then_continue_and_only_an_unfittable_request_stops(
 
     // Phase C: the same bad summaries, but the request still fits the
     // window. The run continues and finishes without any checkpoint — one
-    // failed transaction, then the wait holds the steps that follow it (the
+    // failed transaction, the 2026-12-31 shortening trims the newest
+    // result, then the wait holds the steps that follow it (the
     // conversation never grows by the retry wait before the run ends).
     {
         let events = Events::new();
@@ -2257,8 +2193,9 @@ fn a_failed_summary_lands_the_plan_after_the_failure() {
     );
     assert_eq!(
         log.count("compaction/prune"),
-        1,
-        "the plan landed after the failure: {:?}",
+        2,
+        "the plan landed after the failure and the 2026-12-31 shortening \
+         trimmed the largest result left: {:?}",
         log.events
     );
     assert_eq!(log.count("compaction/start"), 1);
@@ -2411,8 +2348,11 @@ fn prune_text_keeps_character_boundaries_on_multibyte_text() {
 fn a_pruned_result_is_never_pruned_again() {
     let (mut conversation, mut compactor, _estimate, _savings) =
         prune_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 43_000, 3000);
-    // An empty script: if the second call's plan were not empty, the failed
-    // summary would land it and log a second prune.
+    // An empty script: the second call's summary fails, and the failed
+    // summary's plan (empty — the pruned result carries the marker) lands
+    // nothing. The 2026-12-31 shortening then trims the largest result left
+    // — the second one, the newest, inside the tail — so the second prune
+    // event is the shortening's, not a re-prune of the first.
     let events = Events::new();
     let mut summarizer = ScriptSummarizer {
         script: VecDeque::new(),
@@ -2441,8 +2381,9 @@ fn a_pruned_result_is_never_pruned_again() {
         .expect("the pruned conversation fits the window");
     assert_eq!(
         log.count("compaction/prune"),
-        1,
-        "the pruned result was not re-pruned: {:?}",
+        2,
+        "the first call pruned the first result and the shortening trimmed \
+         the second — the pruned one was not pruned again: {:?}",
         log.events
     );
     assert_eq!(
@@ -2453,8 +2394,8 @@ fn a_pruned_result_is_never_pruned_again() {
     let request = conversation.request();
     assert_eq!(
         request.matches(PRUNE_MARK).count(),
-        1,
-        "the marker survived exactly once"
+        2,
+        "both results carry the marker"
     );
     assert!(
         !request.contains(CHECKPOINT_PREAMBLE),
@@ -2769,8 +2710,11 @@ fn after_a_failed_summary_two_steps_in_a_row_make_no_second_summary() {
 fn a_masked_result_is_never_masked_again() {
     let (mut conversation, mut compactor, _estimate, _savings) =
         mask_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 8000, 3000);
-    // An empty script: if the second call's plan were not empty, the failed
-    // summary would land it and log a second mask.
+    // An empty script: the second call's summary fails, and the failed
+    // summary's plan (empty — the masked result carries the marker) lands
+    // nothing. The 2026-12-31 shortening then masks the largest result
+    // left — the second one, the newest, inside the tail — so the second
+    // prune event is the shortening's, not a re-mask of the first.
     let events = Events::new();
     let mut summarizer = ScriptSummarizer {
         script: VecDeque::new(),
@@ -2799,8 +2743,9 @@ fn a_masked_result_is_never_masked_again() {
         .expect("the masked conversation fits the window");
     assert_eq!(
         log.count("compaction/prune"),
-        1,
-        "the masked result was not re-masked: {:?}",
+        2,
+        "the first call masked the first result and the shortening masked \
+         the second — the masked one was not masked again: {:?}",
         log.events
     );
     assert_eq!(
@@ -2811,12 +2756,107 @@ fn a_masked_result_is_never_masked_again() {
     let request = conversation.request();
     assert_eq!(
         request.matches(MASK_MARK).count(),
-        1,
-        "the marker survived exactly once"
+        2,
+        "both results carry the marker"
     );
     assert!(
         !request.contains(CHECKPOINT_PREAMBLE),
         "the failed summary spliced nothing"
+    );
+}
+
+/// 2026-12-31 (incident B): the newest tool result alone is over the
+/// trigger — it sits in the retained tail, so the summary's range never
+/// reaches it, and one job output put about 107,000 tokens in the
+/// conversation. The summary lands on the old range, the estimate stands
+/// over the trigger, and the 2026-12-31 shortening trims the newest result
+/// before the request goes out.
+#[test]
+fn the_newest_tool_result_alone_over_the_trigger_is_shortened_before_the_request() {
+    let events = Events::new();
+    let mut conversation = opened_conversation();
+    // An old step with a result under the prune threshold...
+    conversation.push(&Message::Assistant {
+        content: Some("working on step 1".to_string()),
+        reasoning_content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "call-1".to_string(),
+            name: "read".to_string(),
+            arguments: "{}".to_string(),
+        }],
+    });
+    conversation.push(&Message::ToolResult {
+        content: format!("RESULT-call-1-{}", "x".repeat(2_000)),
+        tool_call_id: "call-1".to_string(),
+    });
+    // ...and the newest result: 43,000 characters, alone over the trigger.
+    conversation.push(&Message::Assistant {
+        content: Some("working on step 2".to_string()),
+        reasoning_content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "call-2".to_string(),
+            name: "read".to_string(),
+            arguments: "{}".to_string(),
+        }],
+    });
+    conversation.push(&Message::ToolResult {
+        content: format!("RESULT-call-2-{}", "x".repeat(43_000)),
+        tool_call_id: "call-2".to_string(),
+    });
+    let mut model = ScriptModel {
+        script: VecDeque::from([finish_step("done")]),
+        events: events.clone(),
+        requests: Vec::new(),
+    };
+    let mut tools = EchoTools { calls: Vec::new(), filler: VecDeque::new() };
+    let mut log = CountingLog { events: Vec::new() };
+    let mut compactor = Compactor::new(3, 12_000);
+    price(&mut compactor, &mut conversation, 30_000);
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::from([summary_turn("Progress: two files were read.")]),
+        events: events.clone(),
+        requests: Vec::new(),
+    };
+    let outcome = run_logged_compacting(
+        &mut conversation,
+        &mut model,
+        &mut tools,
+        10,
+        1,
+        &opening_messages(),
+        &mut log,
+        None,
+        &mut compactor,
+        &mut summarizer,
+    )
+    .expect("the loop runs");
+    assert_eq!(outcome.stop, Stop::Finished);
+    assert_eq!(model.requests.len(), 1, "the request went out once");
+    assert_eq!(
+        summarizer.requests.len(),
+        1,
+        "the summary ran on the old range — the newest result is in the tail"
+    );
+    let request = model.requests.last().expect("the request");
+    assert_eq!(
+        request.matches(SUMMARY_OPEN_TAG).count(),
+        1,
+        "the checkpoint landed on the old range"
+    );
+    assert!(
+        request.contains(PRUNE_MARK),
+        "the newest result carries the prune marker: {}",
+        &request[..400.min(request.len())]
+    );
+    assert!(
+        !request.contains(&"x".repeat(20_000)),
+        "the newest result's middle is gone"
+    );
+    assert_eq!(
+        log.count("compaction/prune"),
+        1,
+        "the shortening logged the trimmed result: {:?}",
+        log.events
     );
 }
 

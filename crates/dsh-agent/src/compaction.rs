@@ -140,9 +140,11 @@ pub fn effective_compact_at(value: u64, given: bool, context: Option<u64>) -> u6
 const TAIL_RATIO: f64 = 0.17;
 /// The fallback tokens-per-byte ratio when no response has been priced yet
 /// (a session just reopened, whose basis is empty): one token per four
-/// bytes, the usual English estimate. Only [`Compactor::compact_now`] uses
-/// it — the automatic path never prices by it, its trigger waits for the
-/// first response.
+/// bytes, the usual English estimate. [`Compactor::compact_now`] and the
+/// first check of a call without a basis use it (2026-12-31: a reopened
+/// session's first request went out uncompacted because the automatic path
+/// priced nothing); once a response is priced, the automatic path prices
+/// with the basis and never falls back.
 const FALLBACK_RATIO: f64 = 0.25;
 /// The share of the trigger a prune alone may land at: when the estimate
 /// minus the rewrite plan's savings is at or below it, the plan lands and no
@@ -783,8 +785,10 @@ impl Compactor {
     }
 
     /// Prices this compactor with a basis the session kept from an earlier
-    /// turn. Only [`Compactor::compact_now`] ever sees one: the automatic
-    /// trigger prices its own responses and stays as it is.
+    /// turn. `serve` gives the turn's compactor the session's last basis, so
+    /// the turn's first call prices with it; `compact_now` prices the
+    /// on-demand figures with it. Without one (a reopened session) the first
+    /// check prices by the byte fallback ([`FALLBACK_RATIO`]).
     pub fn with_basis(mut self, basis: Basis) -> Self {
         self.basis = Some(basis);
         self
@@ -1054,8 +1058,15 @@ impl Compactor {
         // Per call: the loop reads [`Compactor::conversation_changed`] right
         // after this returns.
         self.changed = false;
-        let Some(estimate) = self.estimate(conversation) else {
-            return Ok(());
+        // The first check (2026-12-31): a session without a priced basis —
+        // a reopened one, or a turn whose compactor just took the session's
+        // last basis — prices by the byte fallback; the automatic path used
+        // to wait for the first response, and the first request of a turn
+        // went out uncompacted. Once a response is priced, `estimate` takes
+        // over and the fallback is out of the path.
+        let estimate = match self.estimate(conversation) {
+            Some(value) => value,
+            None => conversation.messages_end() as f64 * FALLBACK_RATIO,
         };
         if estimate <= self.compact_at as f64 {
             return Ok(());
@@ -1133,6 +1144,14 @@ impl Compactor {
             CompactOutcome::Done => {
                 self.failure_mark = None;
                 let after = self.estimate(conversation).unwrap_or(estimate);
+                // 2026-12-31: the checkpoint spliced but the estimate is
+                // still over the trigger — the largest tool result is the
+                // newest one, inside the tail: shorten it.
+                let after = if after > self.compact_at as f64 {
+                    self.shorten_to_trigger(conversation, log, after)
+                } else {
+                    after
+                };
                 eprintln!(
                     "compaction: checkpoint spliced; estimate {:.0} -> {:.0} tokens",
                     estimate, after
@@ -1140,6 +1159,14 @@ impl Compactor {
                 Ok(())
             }
             CompactOutcome::EmptyRange => {
+                // 2026-12-31: the tail kept everything, so the summary had
+                // no range and the estimate stands over the trigger: the
+                // largest tool results — the newest included — shorten.
+                let estimate = if estimate > self.compact_at as f64 {
+                    self.shorten_to_trigger(conversation, log, estimate)
+                } else {
+                    estimate
+                };
                 if estimate > self.window as f64 {
                     let window = self.window;
                     Err(format!(
@@ -1168,6 +1195,14 @@ impl Compactor {
                     self.changed = true;
                 }
                 let after = self.estimate(conversation).unwrap_or(estimate);
+                // 2026-12-31: the summary failed and the estimate is still
+                // over the trigger: the largest tool results — the newest
+                // included — shorten before the window check.
+                let after = if after > self.compact_at as f64 {
+                    self.shorten_to_trigger(conversation, log, after)
+                } else {
+                    after
+                };
                 if after > self.window as f64 {
                     let window = self.window;
                     Err(format!(
@@ -1203,6 +1238,99 @@ impl Compactor {
             self.compact(conversation, summarizer, log, turn, user_ledger, false),
             CompactOutcome::Done
         )
+    }
+
+    /// 2026-12-31: the estimate still over the trigger after a compaction —
+    /// the biggest tool result is the newest one, inside the retained tail
+    /// the summary and the rewrite plan never reach (one job output put
+    /// about 107,000 tokens in the conversation and three summaries ran
+    /// without making it smaller). Shorten the largest tool results — the
+    /// newest included — with the plan's trim/mask, one at a time, until
+    /// the estimate lands at or below the trigger or no result is left to
+    /// shorten. The loop prices the savings the same way; `estimate` is
+    /// returned as it stands after the last rewrite.
+    fn shorten_to_trigger(
+        &mut self,
+        conversation: &mut Conversation,
+        log: &mut impl SessionLog,
+        mut estimate: f64,
+    ) -> f64 {
+        let ratio = self.ratio();
+        while estimate > self.compact_at as f64 {
+            let Some(item) = self.largest_result(conversation) else {
+                break;
+            };
+            let old_bytes = item.end - item.start;
+            let saved_bytes = old_bytes.saturating_sub(item.new_bytes);
+            let index = item.index;
+            let mode = item.mode.clone();
+            conversation.splice(item.start, item.end, &item.message);
+            let tokens = (old_bytes as f64 * ratio).round().max(0.0) as u64;
+            let (head_chars, tail_chars) = match &mode {
+                PruneMode::Trim => (PRUNE_HEAD_CHARS as u64, PRUNE_TAIL_CHARS as u64),
+                _ => (MASK_HEAD_CHARS as u64, 0),
+            };
+            log.compaction_prune(
+                index as u64,
+                tokens,
+                head_chars,
+                tail_chars,
+                mode.as_str(),
+            );
+            self.changed = true;
+            estimate = match self.estimate(conversation) {
+                Some(value) => value,
+                None => estimate - saved_bytes as f64 * ratio,
+            };
+        }
+        estimate
+    }
+
+    /// The largest tool result of the whole conversation — the retained
+    /// tail included — that the trim/mask has not rewritten yet, as a plan
+    /// item ready to splice: over [`MASK_THRESHOLD_CHARS`] characters, no
+    /// prune or mask marker in it (a result already rewritten once is never
+    /// rewritten again), the replacement [`cut_result`] builds for it.
+    fn largest_result(&self, conversation: &mut Conversation) -> Option<PruneItem> {
+        let spans = conversation.message_spans().to_vec();
+        let opening = self.opening_messages.min(spans.len());
+        // Copy the content first: `request` borrows the conversation mutably.
+        let mut best: Option<(usize, usize, String, String)> = None;
+        {
+            let text = conversation.request();
+            for (index, span) in spans.iter().enumerate().skip(opening) {
+                if span.kind != MessageKind::ToolResult {
+                    continue;
+                }
+                let Some((content, tool_call_id)) = result_parts(&text[span.start..span.end])
+                else {
+                    continue;
+                };
+                if content.contains(PRUNE_MARKER) || content.contains(MASK_MARKER) {
+                    continue;
+                }
+                if char_count(&content) <= MASK_THRESHOLD_CHARS {
+                    continue;
+                }
+                let larger = match &best {
+                    Some((_, prev, _, _)) => span.end - span.start > *prev,
+                    None => true,
+                };
+                if larger {
+                    best = Some((index, span.end - span.start, content, tool_call_id));
+                }
+            }
+        }
+        let (index, _bytes, content, tool_call_id) = best?;
+        let span = conversation
+            .message_spans()
+            .iter()
+            .enumerate()
+            .skip(opening)
+            .find(|(i, _)| *i == index)
+            .map(|(_, span)| *span)?;
+        let (mode, new_content) = cut_result(&content);
+        Some(PruneItem::result(index, &span, mode, new_content, tool_call_id))
     }
 
     /// The rewrite plan (piece 9c): the tool results after the opening
@@ -1836,12 +1964,10 @@ impl Compactor {
     /// piece 9c prune plan share it, so a pruned result never sits in the
     /// retained tail.
     fn tail_start(&self, conversation: &Conversation) -> Option<usize> {
-        let basis = self.basis.as_ref()?;
-        if basis.request_bytes == 0 || basis.prompt_tokens <= 0 {
-            return None;
-        }
-        let ratio = basis.prompt_tokens as f64 / basis.request_bytes as f64;
-        self.tail_start_at(conversation, ratio)
+        // The walk prices by the basis's own ratio; without a usable basis
+        // (a reopened session's first check, 2026-12-31) the fallback ratio
+        // prices it, the way [`Compactor::compact_now`] does.
+        self.tail_start_at(conversation, self.ratio())
     }
 
     /// The tail walk, priced by any ratio: [`Compactor::tail_start`] calls it
@@ -1885,9 +2011,7 @@ impl Compactor {
     /// priced by the estimate. `None` when nothing can be compacted.
     fn select_range(&self, conversation: &Conversation) -> Option<Range> {
         let tail_start = self.tail_start(conversation)?;
-        let basis = self.basis.as_ref()?;
-        let ratio = basis.prompt_tokens as f64 / basis.request_bytes as f64;
-        self.range_at(conversation, tail_start, ratio)
+        self.range_at(conversation, tail_start, self.ratio())
     }
 
     /// The range between the opening and `tail_start`, priced by any ratio:
