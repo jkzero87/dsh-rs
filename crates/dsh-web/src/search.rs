@@ -397,6 +397,102 @@ pub fn parse_parallel(body: &str) -> Result<Vec<WebResult>, String> {
     Err(blocked_or_unparseable("Parallel", body, &text))
 }
 
+// ---------------------------------------------------------------------------
+// csdn site search (keyless): JSON body, result_vos list; titles/snippets carry <em> marks
+// ---------------------------------------------------------------------------
+
+/// Drop the `<em>`…`</em>` highlight marks the site wraps around matched words.
+fn strip_em(text: &str) -> String {
+    text.replace("<em>", "").replace("</em>", "")
+}
+
+pub fn parse_csdn(body: &str) -> Result<Vec<WebResult>, String> {
+    if body.trim().is_empty() {
+        return Err("Csdn returned an empty response".to_string());
+    }
+    let data: Value = serde_json::from_str(body)
+        .map_err(|_| blocked_or_unparseable("Csdn", body, body))?;
+    let vos = data
+        .get("result_vos")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for vo in &vos {
+        let Some(raw_url) = vo.get("url_location").and_then(|u| u.as_str()) else { continue };
+        let Some(url) = clean_url(decode_entities(raw_url).as_ref()) else { continue };
+        let title = vo
+            .get("title")
+            .and_then(|t| t.as_str())
+            .map(|t| strip_em(decode_entities(t.trim()).as_ref()).trim().to_string())
+            .filter(|t| !t.is_empty());
+        let snippet = vo
+            .get("digest")
+            .and_then(|d| d.as_str())
+            .map(|d| strip_em(decode_entities(d.trim()).as_ref()).trim().to_string())
+            .filter(|s| !s.is_empty());
+        out.push(WebResult { title, url, snippet });
+    }
+    if out.is_empty() {
+        return Err(if looks_blocked(body) {
+            "blocked page: Csdn did not answer".to_string()
+        } else {
+            "Csdn returned no results".to_string()
+        });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// juejin site search (keyless): JSON body, err_no + data list
+// ---------------------------------------------------------------------------
+
+pub fn parse_juejin(body: &str) -> Result<Vec<WebResult>, String> {
+    if body.trim().is_empty() {
+        return Err("Juejin returned an empty response".to_string());
+    }
+    let data: Value = serde_json::from_str(body)
+        .map_err(|_| blocked_or_unparseable("Juejin", body, body))?;
+    if data.get("err_no").and_then(|v| v.as_i64()) != Some(0) {
+        let msg = data
+            .get("err_msg")
+            .and_then(|m| m.as_str())
+            .unwrap_or("unknown error");
+        return Err(format!("Juejin API error: {}", msg.chars().take(200).collect::<String>()));
+    }
+    let items = data
+        .get("data")
+        .and_then(|d| d.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for item in &items {
+        let model = &item["result_model"];
+        let Some(article_id) = model.get("article_id").and_then(|v| v.as_str()) else { continue };
+        let url = format!("https://juejin.cn/post/{article_id}");
+        let Some(url) = clean_url(&url) else { continue };
+        let title = item
+            .get("title_highlight")
+            .and_then(|t| t.as_str())
+            .map(|t| strip_em(decode_entities(t.trim()).as_ref()).trim().to_string())
+            .filter(|t| !t.is_empty());
+        let snippet = item
+            .get("content_highlight")
+            .and_then(|d| d.as_str())
+            .map(|d| strip_em(decode_entities(d.trim()).as_ref()).trim().to_string())
+            .filter(|s| !s.is_empty());
+        out.push(WebResult { title, url, snippet });
+    }
+    if out.is_empty() {
+        return Err(if looks_blocked(body) {
+            "blocked page: Juejin did not answer".to_string()
+        } else {
+            "Juejin returned no results".to_string()
+        });
+    }
+    Ok(out)
+}
+
 
 /// Split an MCP text block into "Title: X"-delimited blocks without look-around
 /// (the `regex` crate does not support it).
@@ -475,6 +571,15 @@ pub fn merge_results(lists: &[Vec<WebResult>]) -> Vec<MergedResult> {
 }
 
 // ---------------------------------------------------------------------------
+// Chinese pages: the --zh list shows them first
+// ---------------------------------------------------------------------------
+
+/// True when the text carries at least one CJK unified ideograph.
+pub fn has_cjk(text: &str) -> bool {
+    text.chars().any(|c| matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF))
+}
+
+// ---------------------------------------------------------------------------
 // Engine definitions: request shape and parser for each chosen engine
 // ────────────────-----------------------------------------------------------
 
@@ -487,12 +592,19 @@ pub const CHOSEN_ENGINES: [Engine; 4] = [
     Engine::Parallel,
 ];
 
+/// The keyless engines added for the Chinese half of `--zh` (measured 2027-01-01,
+/// scratch/zh-measure): site searches that answer a Chinese query with Chinese pages.
+/// Request shapes follow github.com/Aas-ee/open-webSearch (Apache-2.0).
+pub const ZH_ENGINES: [Engine; 2] = [Engine::Csdn, Engine::Juejin];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
     Keenable,
     Exa,
     BingRss,
     Parallel,
+    Csdn,
+    Juejin,
 }
 
 #[derive(Debug, Clone)]
@@ -510,6 +622,8 @@ impl Engine {
             Engine::Exa => "exa",
             Engine::BingRss => "bing-rss",
             Engine::Parallel => "parallel",
+            Engine::Csdn => "csdn",
+            Engine::Juejin => "juejin",
         }
     }
 
@@ -572,6 +686,38 @@ impl Engine {
                     "params": { "name": "web_search", "arguments": { "objective": query, "search_queries": [query], "session_id": session_id } }
                 }).to_string()),
             },
+            Engine::Csdn => EngineRequest {
+                method: "GET",
+                url: {
+                    let mut url = url::Url::parse("https://so.csdn.net/api/v3/search").unwrap();
+                    url.query_pairs_mut()
+                        .append_pair("q", query)
+                        .append_pair("p", "1");
+                    url.to_string()
+                },
+                headers: vec![("accept", "*/*".to_string())],
+                body: None,
+            },
+            Engine::Juejin => EngineRequest {
+                method: "GET",
+                url: {
+                    let mut url = url::Url::parse("https://api.juejin.cn/search_api/v1/search").unwrap();
+                    url.query_pairs_mut()
+                        .append_pair("aid", "2608")
+                        .append_pair("uuid", "7259393293459605051")
+                        .append_pair("spider", "0")
+                        .append_pair("query", query)
+                        .append_pair("id_type", "0")
+                        .append_pair("cursor", "0")
+                        .append_pair("limit", &max_results.min(20).to_string())
+                        .append_pair("search_type", "0")
+                        .append_pair("sort_type", "0")
+                        .append_pair("version", "1");
+                    url.to_string()
+                },
+                headers: vec![("accept", "*/*".to_string())],
+                body: None,
+            },
         }
     }
 
@@ -581,6 +727,8 @@ impl Engine {
             Engine::Exa => parse_exa(body),
             Engine::BingRss => parse_bing_rss(body),
             Engine::Parallel => parse_parallel(body),
+            Engine::Csdn => parse_csdn(body),
+            Engine::Juejin => parse_juejin(body),
         }
     }
 
@@ -591,6 +739,8 @@ impl Engine {
             "exa" => Some(Engine::Exa),
             "bing-rss" => Some(Engine::BingRss),
             "parallel" => Some(Engine::Parallel),
+            "csdn" => Some(Engine::Csdn),
+            "juejin" => Some(Engine::Juejin),
             _ => None,
         }
     }

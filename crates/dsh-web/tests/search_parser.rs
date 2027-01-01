@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use dsh_web::search::{
-    merge_results, normalize_url, parse_bing_rss, parse_exa, parse_keenable, parse_parallel,
-    WebResult,
+    merge_results, normalize_url, parse_bing_rss, parse_csdn, parse_exa, parse_juejin,
+    parse_keenable, parse_parallel, WebResult,
 };
 
 fn fixture(name: &str) -> String {
@@ -54,6 +54,26 @@ fn parallel_parses_title_url_snippet() {
 }
 
 #[test]
+fn csdn_parses_title_url_snippet() {
+    let items = parse_csdn(&fixture("csdn.json")).expect("csdn must parse");
+    assert_eq!(items.len(), 1);
+    // the <em> highlight marks are dropped from the title and the snippet
+    assert_eq!(items[0].title.as_deref(), Some("Rust智能体上下文压缩实现"));
+    assert_eq!(items[0].url, "https://blog.csdn.net/example/article/details/123456");
+    assert_eq!(items[0].snippet.as_deref(), Some("一个Rust上下文压缩引擎的实现。"));
+}
+
+#[test]
+fn juejin_parses_title_url_snippet() {
+    let items = parse_juejin(&fixture("juejin.json")).expect("juejin must parse");
+    assert_eq!(items.len(), 1);
+    // the <em> highlight marks are dropped, the URL is built from the article id
+    assert_eq!(items[0].title.as_deref(), Some("Rust智能体框架"));
+    assert_eq!(items[0].url, "https://juejin.cn/post/7000000000000000001");
+    assert_eq!(items[0].snippet.as_deref(), Some("上下文压缩的Rust实现"));
+}
+
+#[test]
 fn blocked_page_is_an_error_not_zero_results() {
     let captcha = fixture("blocked.html");
     for (name, parser) in [
@@ -61,6 +81,8 @@ fn blocked_page_is_an_error_not_zero_results() {
         ("exa", parse_exa as fn(&str) -> Result<Vec<WebResult>, String>),
         ("keenable", parse_keenable as fn(&str) -> Result<Vec<WebResult>, String>),
         ("parallel", parse_parallel as fn(&str) -> Result<Vec<WebResult>, String>),
+        ("csdn", parse_csdn as fn(&str) -> Result<Vec<WebResult>, String>),
+        ("juejin", parse_juejin as fn(&str) -> Result<Vec<WebResult>, String>),
     ] {
         let err = parser(&captcha).expect_err(&format!("{name} must reject the captcha page"));
         assert!(err.to_lowercase().contains("blocked") || err.to_lowercase().contains("unrecognized") || err.to_lowercase().contains("not"),
@@ -80,9 +102,13 @@ fn blocked_and_empty_mcp_bodies_are_errors() {
     assert!(parse_exa("<html>not a result</html>").is_err());
     assert!(parse_keenable("<html>not a result</html>").is_err());
     assert!(parse_parallel("<html>not a result</html>").is_err());
+    assert!(parse_csdn("<html>not a result</html>").is_err());
+    assert!(parse_juejin("<html>not a result</html>").is_err());
     assert!(parse_exa("").is_err());
     assert!(parse_keenable("").is_err());
     assert!(parse_parallel("").is_err());
+    assert!(parse_csdn("").is_err());
+    assert!(parse_juejin("").is_err());
 }
 
 #[test]

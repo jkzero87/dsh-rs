@@ -19,6 +19,10 @@
 //! of them fails or is empty, the next engines in the frozen order (bing-rss, then parallel)
 //! are asked one at a time until two engines have results or the list ends. The whole search
 //! is bounded by a 10 s total budget.
+//!
+//! With `--zh`, the Chinese half runs keenable, exa and the keyless Chinese site searches
+//! (csdn, juejin) at the same time; its list leaves out the pages the English list shows and
+//! puts the pages with Chinese text first.
 
 use std::io::Read;
 use std::process::ExitCode;
@@ -28,7 +32,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use url::Url;
 
-use dsh_web::search::{cap_chars, merge_results, Engine, WebResult};
+use dsh_web::search::{cap_chars, has_cjk, merge_results, normalize_url, Engine, WebResult, ZH_ENGINES};
 use dsh_web::Mode;
 
 type Resp = ureq::http::Response<ureq::Body>;
@@ -258,14 +262,16 @@ fn lang_failure(run: &LangRun) -> &'static str {
     }
 }
 
-/// One language's search: phase 1 asks the first two engines at the same time, phase 2
-/// walks the rest of the frozen order until two lists answer. `fetch` is the transport
+/// One language's search: phase 1 asks the given engines at the same time, phase 2
+/// walks the given fallback order until two lists answer. `fetch` is the transport
 /// seam: the live search passes [`fetch_engine`], the offline tests pass fake answers.
 fn gather(
     query: &str,
     max_results: usize,
     skip: Option<Engine>,
     fetch: &(dyn Fn(Engine, &str, &str, usize, Instant) -> EngineOutcome + Sync),
+    phase1: &[Engine],
+    phase2: &[Engine],
 ) -> LangRun {
     let started = Instant::now();
     let deadline = started + TOTAL_TIMEOUT;
@@ -273,15 +279,16 @@ fn gather(
     // A `&str` of the session id: Copy, so the phase-1 closures borrow it instead of moving.
     let sid: &str = &session_id;
 
-    // Phase 1: the first two engines at the same time (keenable, exa), unless skipped.
-    let first_two: Vec<Engine> = [Engine::Keenable, Engine::Exa]
-        .into_iter()
+    // Phase 1: the given engines at the same time, unless skipped.
+    let first: Vec<Engine> = phase1
+        .iter()
+        .copied()
         .filter(|&e| Some(e) != skip)
         .collect();
-    let mut outcomes = Vec::with_capacity(first_two.len());
+    let mut outcomes = Vec::with_capacity(first.len());
     std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(first_two.len());
-        for &engine in &first_two {
+        let mut handles = Vec::with_capacity(first.len());
+        for &engine in &first {
             handles.push(s.spawn(move || fetch(engine, query, sid, max_results, deadline)));
         }
         for handle in handles {
@@ -294,17 +301,17 @@ fn gather(
         .filter_map(|o| o.result.as_ref().ok().cloned())
         .collect();
 
-    // Phase 2: if one of the first two engines fails or is empty, ask the next engines in the
-    // frozen order (bing-rss, then parallel) until two engines have results or the list ends.
+    // Phase 2: if fewer than two lists answered, ask the fallback engines one at a time
+    // until two engines have results or the list ends.
     if lists.len() < 2 {
-        for engine in [Engine::BingRss, Engine::Parallel] {
+        for engine in phase2 {
             if lists.len() >= 2 || started.elapsed() >= TOTAL_TIMEOUT {
                 break;
             }
-            if Some(engine) == skip {
+            if Some(*engine) == skip {
                 continue;
             }
-            let outcome = fetch(engine, query, sid, max_results, deadline);
+            let outcome = fetch(*engine, query, sid, max_results, deadline);
             if let Ok(list) = outcome.result.as_ref()
                 && !list.is_empty()
             {
@@ -321,9 +328,13 @@ fn gather(
     }
 }
 
+/// The English half's engines, frozen (piece W2): keenable + exa at once, then bing-rss, parallel.
+const EN_PHASE1: [Engine; 2] = [Engine::Keenable, Engine::Exa];
+const EN_PHASE2: [Engine; 2] = [Engine::BingRss, Engine::Parallel];
+
 fn search_cmd(query: &str, max_results: usize, skip: Option<Engine>) -> Result<(), Fail> {
     let max_results = max_results.min(MAX_RESULTS_CAP);
-    let run = gather(query, max_results, skip, &fetch_engine);
+    let run = gather(query, max_results, skip, &fetch_engine, &EN_PHASE1, &EN_PHASE2);
 
     if !run.lists.is_empty() {
         let merged = merge_results(&run.lists);
@@ -355,9 +366,15 @@ fn search_bilingual(
     skip: Option<Engine>,
 ) -> Result<(), Fail> {
     let max_results = max_results.min(MAX_RESULTS_CAP);
+    // The Chinese half adds the keyless Chinese site searches (csdn, juejin) to the same
+    // first-two engines; all four run at the same time, and there is no fallback phase.
+    let zh_phase1: Vec<Engine> = [Engine::Keenable, Engine::Exa]
+        .into_iter()
+        .chain(ZH_ENGINES.into_iter())
+        .collect();
     let (en, zh) = std::thread::scope(|s| {
-        let en = s.spawn(|| gather(query_en, max_results, skip, &fetch_engine));
-        let zh = s.spawn(|| gather(query_zh, max_results, skip, &fetch_engine));
+        let en = s.spawn(|| gather(query_en, max_results, skip, &fetch_engine, &EN_PHASE1, &EN_PHASE2));
+        let zh = s.spawn(|| gather(query_zh, max_results, skip, &fetch_engine, &zh_phase1, &[]));
         (
             en.join().expect("english search thread"),
             zh.join().expect("chinese search thread"),
@@ -382,10 +399,61 @@ fn search_bilingual(
 }
 
 /// The whole stdout of a `--zh` search, as text: the tests check it without a terminal.
+/// The Chinese list leaves out every page the English list shows and puts the pages
+/// with Chinese text first.
 fn render_bilingual(en: &LangRun, zh: &LangRun, max_results: usize) -> String {
     let mut out = render_lang("English", en, max_results);
     out.push('\n');
-    out.push_str(&render_lang("Chinese", zh, max_results));
+    out.push_str(&render_lang_zh("Chinese", zh, en, max_results));
+    out
+}
+
+/// The normalized URLs of the pages the English list shows: the Chinese list drops them.
+fn en_shown_urls(en: &LangRun, max_results: usize) -> std::collections::HashSet<String> {
+    merge_results(&en.lists)
+        .into_iter()
+        .take(max_results)
+        .filter_map(|m| normalize_url(&m.url))
+        .collect()
+}
+
+/// The Chinese list: merged, minus the pages the English list shows, pages with Chinese
+/// text first (each group keeps the merged order), at most `max_results`.
+fn zh_list(zh: &LangRun, exclude: &std::collections::HashSet<String>, max_results: usize) -> Vec<dsh_web::search::MergedResult> {
+    let merged = merge_results(&zh.lists);
+    let kept: Vec<_> = merged
+        .into_iter()
+        .filter(|m| !exclude.contains(&normalize_url(&m.url).unwrap_or_default()))
+        .collect();
+    let mut zh_first = Vec::new();
+    let mut rest = Vec::new();
+    for m in kept {
+        let is_zh = m
+            .title
+            .as_deref()
+            .is_some_and(has_cjk)
+            || m.snippet.as_deref().is_some_and(has_cjk);
+        if is_zh {
+            zh_first.push(m);
+        } else {
+            rest.push(m);
+        }
+    }
+    zh_first.extend(rest);
+    zh_first.into_iter().take(max_results).collect()
+}
+
+/// One language's block, Chinese version: the list goes through [`zh_list`], the rest is
+/// [`render_lang`].
+fn render_lang_zh(title: &str, run: &LangRun, en: &LangRun, max_results: usize) -> String {
+    let mut out = format!("{title}\n");
+    if run.lists.is_empty() {
+        out.push_str(&format!("{title} search failed: {}\n", lang_failure(run)));
+    } else {
+        let shown = zh_list(run, &en_shown_urls(en, max_results), max_results);
+        out.push_str(&results_text(&shown));
+    }
+    out.push_str(&last_line_text(&run.outcomes, run.elapsed));
     out
 }
 
@@ -752,6 +820,60 @@ mod tests {
             text.contains("Chinese\nChinese search failed: every engine failed\n[web_search] engines used: none; engines failed: keenable (HTTP 503), exa (HTTP 503); time: 0.90s\n"),
             "{text}"
         );
+    }
+
+    /// A Chinese run whose list carries one non-Chinese page first, one Chinese page second.
+    fn chinese_mixed_run() -> LangRun {
+        LangRun {
+            outcomes: vec![],
+            lists: vec![vec![
+                res("English page in the zh run", "https://zh.example/e"),
+                res("中文页面", "https://zh.example/b"),
+            ]],
+            elapsed: Duration::from_millis(400),
+        }
+    }
+
+    #[test]
+    fn zh_list_puts_chinese_pages_first() {
+        let en = english_run();
+        let shown = zh_list(&chinese_mixed_run(), &en_shown_urls(&en, 8), 8);
+        let urls: Vec<_> = shown.iter().map(|m| m.url.as_str()).collect();
+        assert_eq!(urls, ["https://zh.example/b", "https://zh.example/e"]);
+    }
+
+    #[test]
+    fn zh_list_drops_pages_the_english_list_shows() {
+        // english_run() shows https://en.example/a; the zh list carries the same page
+        // (www + trailing slash: one normalized URL) and one Chinese page.
+        let zh = LangRun {
+            outcomes: vec![],
+            lists: vec![vec![
+                res("Dup", "https://www.en.example/a/"),
+                res("中文页面", "https://zh.example/b"),
+            ]],
+            elapsed: Duration::from_millis(400),
+        };
+        let shown = zh_list(&zh, &en_shown_urls(&english_run(), 8), 8);
+        let urls: Vec<_> = shown.iter().map(|m| m.url.as_str()).collect();
+        assert_eq!(urls, ["https://zh.example/b"]);
+    }
+
+    #[test]
+    fn zh_failed_new_engine_still_shows_the_others_and_the_line_says_it() {
+        // csdn (a new Chinese engine) fails; exa answers with a Chinese page: the list
+        // still prints, and the [web_search] line names csdn as failed.
+        let zh = LangRun {
+            outcomes: vec![
+                ok(Engine::Exa, vec![res("中文页面", "https://zh.example/b")]),
+                bad(Engine::Csdn, "HTTP 403"),
+            ],
+            lists: vec![vec![res("中文页面", "https://zh.example/b")]],
+            elapsed: Duration::from_millis(800),
+        };
+        let text = render_bilingual(&english_run(), &zh, 8);
+        assert!(text.contains("Chinese\n1. 中文页面\n   https://zh.example/b"), "{text}");
+        assert!(text.contains("engines failed: csdn (HTTP 403)"), "{text}");
     }
 
     #[test]
