@@ -1157,6 +1157,42 @@ async fn the_agents_switch_does_nothing_while_a_session_runs(cx: &mut TestAppCon
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The 2026-12-31 task: start_rust_layout does nothing while any session
+/// runs or waits for an approval — the model serves those — the same rule
+/// as the stop and the switch; no action starts and no script runs.
+#[gpui_kit::test]
+async fn start_rust_layout_runs_no_script_while_a_session_runs(cx: &mut TestAppContext) {
+    let _lock = AgentsHomeLock::acquire();
+    let (dir, order) = fake_engine_folder("rust-guard");
+    let _home = crate::model_control::HomeOverride::set(&dir);
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            if let Some(chat) = v.active_chat_mut() {
+                chat.running = true;
+            }
+            v.start_rust_layout(cx);
+        })
+    });
+    let (action, ran) = cx.update(|app| {
+        view.update(app, |v, _| (v.model_action.is_some(), order.exists()))
+    });
+    assert!(
+        !action,
+        "start_rust_layout started an action while a session runs"
+    );
+    assert!(
+        !ran,
+        "start_rust_layout ran a script while a session runs"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The 2026-12-30 task: the join on the wide dock's task line — while a
 /// join runs, the line reads "joining" (the amber of "asks you") and the
 /// time since the join started at the left, the joined count at the

@@ -172,9 +172,19 @@ impl ChatView {
 
     /// The menu's "Start Rust engine" (Juan 2026-12-29): it mounts the
     /// layout of the number shown — the switch's change, without the
-    /// number's check. Basalt stays as it is, through `start_model`.
+    /// number's check. Basalt stays as it is, through `start_model`. The
+    /// 2026-12-31 task: it does nothing while any session runs or waits
+    /// for an approval — the model serves those — the same rule as
+    /// `stop_model` and `set_agents`; the menu item is disabled then.
     pub(super) fn start_rust_layout(&mut self, cx: &mut Context<Self>) {
         if action_under_way(&self.model_action) {
+            return;
+        }
+        if self
+            .sessions
+            .values()
+            .any(|chat| chat.running || chat.state.waiting_for_approval())
+        {
             return;
         }
         let agents = self.agents;

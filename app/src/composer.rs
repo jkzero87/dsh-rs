@@ -454,6 +454,12 @@ impl ChatView {
             .sessions
             .values()
             .any(|chat| chat.running);
+        // The 2026-12-31 task: the "Start Rust engine" item's rule — any
+        // session running or waiting for an approval, the same as the stop.
+        let any_session_busy = self
+            .sessions
+            .values()
+            .any(|chat| chat.running || chat.state.waiting_for_approval());
         // The control's text, colour and dot, for every state.
         let (model_text, model_colour, model_dot, model_tooltip) = match &self.model_action {
             Some(ModelAction::Starting(_, started)) => (
@@ -756,17 +762,31 @@ impl ChatView {
                         // change. Basalt stays as it is.
                         let label = format!("Start {}", model_control::Engine::Rust.label());
                         let weak_item = weak_menu.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(label).on_click(
-                                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                    if let Some(view) = weak_item.upgrade() {
-                                        view.update(cx, |view, cx| {
-                                            view.start_rust_layout(cx);
-                                        });
-                                    }
-                                },
-                            ),
-                        );
+                        let item_text = label.clone();
+                        // The 2026-12-31 task: disabled while any session
+                        // runs or waits for an approval, with the line over
+                        // it — the same rule as the model's stop.
+                        let item = PopupMenuItem::element(move |_, _| {
+                            let mut row = div().id("start-rust-engine-item").child(item_text.clone());
+                            if any_session_busy {
+                                row = row.opacity(0.5).tooltip(
+                                    move |_: &mut Window, cx: &mut App| {
+                                        let text = "A task is running".to_string();
+                                        cx.new(|_| PathTooltip { text }).into()
+                                    },
+                                );
+                            }
+                            row
+                        })
+                        .disabled(any_session_busy)
+                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak_item.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.start_rust_layout(cx);
+                                });
+                            }
+                        });
+                        menu = menu.item(item);
                         let label = format!("Start {}", model_control::Engine::Basalt.label());
                         let weak_item = weak_menu.clone();
                         menu = menu.item(
@@ -1360,6 +1380,9 @@ impl ChatView {
                     .blur_radius(px(14.)),
             );
         }
+        // The 2026-12-31 task: the notice lines over the text box — the
+        // model change and the waiting build — the card's first child.
+        let notice_lines = self.notice_lines(&weak, _tokens, &self.text_probe);
         let composer_card = div()
             .flex()
             .flex_col()
@@ -1376,6 +1399,7 @@ impl ChatView {
                     probe.borrow_mut().insert("composer".into(), bounds);
                 }
             })
+            .when_some(notice_lines, |this, el| this.child(el))
             .when_some(task_line, |this, section| this.child(section))
             .child(text_box)
             .child(controls_row);

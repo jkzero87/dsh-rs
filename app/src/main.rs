@@ -101,6 +101,9 @@ mod model_run;
 // Close-card task (Juan 2026-12-31): the one close function and the
 // confirmation card over the window.
 mod close;
+// The 2026-12-31 task: the notice lines over the text box — the model
+// change and the waiting build — with an x to hide each.
+mod notices;
 // Settings task part 1 (Juan 2026-12-24): the new-session defaults, the look
 // preferences, and the settings panel over the chat column.
 mod settings;
@@ -874,6 +877,18 @@ struct ChatView {
     /// Close-card task: the "Cancel" button's focus handle — the card
     /// focuses it when it opens, so Enter never closes by accident.
     close_cancel_focus: FocusHandle,
+    /// The 2026-12-31 task: the model-change watch — the last up model's
+    /// identity, so the title status loop can say when a later up model
+    /// differs. [`ChatView::start_title_status`] is the only writer.
+    model_watch: title_status::ModelChangeWatch,
+    /// The 2026-12-31 task: the model-change notice line over the text
+    /// box; `None` until the first change. [`ChatView::start_title_status`]
+    /// writes it, the `x` hides it.
+    model_notice: Option<notices::NoticeLine>,
+    /// The 2026-12-31 task: the waiting-build notice line over the text
+    /// box; `None` until a new build waits. The build watch loop writes
+    /// it, the `x` hides it.
+    build_notice: Option<notices::NoticeLine>,
     /// The two-agent switch's number (Juan 2026-12-29): the window's — the
     /// cards are shared, so every session, new or loaded, uses it. It
     /// follows what is mounted (2 when :8095 answers too, else 1) and the
@@ -1121,6 +1136,10 @@ impl ChatView {
             // Close-card task: no card stands at the window's opening.
             close_card: None,
             close_cancel_focus: cx.focus_handle(),
+            // The 2026-12-31 task: no notice line and no watched model yet.
+            model_watch: title_status::ModelChangeWatch::default(),
+            model_notice: None,
+            build_notice: None,
             // The two-agent switch: the window opens on 1 until the first
             // title status read says what is mounted.
             agents: 1,
@@ -1424,6 +1443,23 @@ impl ChatView {
                     // the number is the window's, not a session's.
                     if !action_under_way(&view.model_action) {
                         view.agents = agents_number(&status.model, status.separate, view.agents);
+                    }
+                    // The 2026-12-31 task: the model-change notice — the
+                    // watch keeps the last up model; when this up model
+                    // differs, the notice line stands over the text box,
+                    // with the summarizing sentence when the conversation
+                    // on screen is over the new context's trigger. The
+                    // first up read is the baseline: nothing shows.
+                    if let Some(up) = title_status::UpIdentity::of(&status.model) {
+                        let tokens = view
+                            .active_chat()
+                            .and_then(|chat| chat.state.context_tokens);
+                        if let Some(text) =
+                            title_status::change_notice(&mut view.model_watch, &up, tokens)
+                        {
+                            notices::set(&mut view.model_notice, text);
+                            cx.notify();
+                        }
                     }
                 });
                 if last.as_ref() == Some(&status) {
@@ -1799,6 +1835,11 @@ impl Render for ChatView {
                     })
                     .child(warning.clone())
             });
+        // The 2026-12-31 task: the notice lines over the text box — the
+        // model change and the waiting build — one thin muted line each,
+        // with an x to hide it. They stand above the composer rows in both
+        // hosts (the dock and the start card).
+        let notice_lines = self.notice_lines(&weak, &tokens, &self.text_probe);
         let error_banner = self.active_chat().and_then(|chat| {
             let err = chat.state.error.as_ref()?;
             let mut banner_bg = tokens.colors.destructive;
@@ -2340,6 +2381,7 @@ impl Render for ChatView {
                         probe.borrow_mut().insert("composer".into(), bounds);
                     }
                 })
+                .when_some(notice_lines, |this, el| this.child(el))
                 .when_some(task_line, |this, line| this.child(line))
                 .child(text_row)
                 .child(div().w_full().h(px(1.)).bg(card_border))

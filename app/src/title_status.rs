@@ -404,10 +404,141 @@ pub fn parse_models(reply: &str) -> ModelState {
     }
 }
 
+/// The identity of an up model the change notice compares (2026-12-31):
+/// the model file, the cards and the context. The model id stays for the
+/// short name when no file is there. [`ModelState::Up`] carries it; any
+/// other state is not up and has no identity.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct UpIdentity {
+    pub model: String,
+    pub model_file: Option<String>,
+    pub cards: Option<u32>,
+    pub context: Option<u64>,
+}
+
+impl UpIdentity {
+    /// The identity of `state` when it is up, `None` otherwise.
+    pub fn of(state: &ModelState) -> Option<UpIdentity> {
+        match state {
+            ModelState::Up {
+                model,
+                model_file,
+                cards,
+                context,
+                ..
+            } => Some(UpIdentity {
+                model: model.clone(),
+                model_file: model_file.clone(),
+                cards: *cards,
+                context: *context,
+            }),
+            ModelState::Off | ModelState::NotAnswering => None,
+        }
+    }
+}
+
+/// The compaction trigger of a context (2026-12-31): the rule of
+/// `effective_compact_at` in `crates/dsh-agent/src/compaction.rs` with
+/// `given` false — the app never passes `--compact-at`. A context under
+/// the default window triggers at 82 percent of it; else the window less
+/// the output reserve and the safety margin; no context, the default
+/// window's trigger.
+pub fn compact_trigger(context: Option<u64>) -> u64 {
+    /// The default context window (dsh-agent's `CONTEXT_WINDOW`).
+    const CONTEXT_WINDOW: u64 = 131_072;
+    /// The output reserve (dsh-agent's `OUTPUT_RESERVE_TOKENS`).
+    const OUTPUT_RESERVE: u64 = 2_048;
+    /// The safety margin (dsh-agent's `SAFETY_MARGIN_TOKENS`).
+    const SAFETY_MARGIN: u64 = 21_504;
+    match context {
+        Some(ctx) if ctx < CONTEXT_WINDOW => ctx * 82 / 100,
+        Some(ctx) => ctx - OUTPUT_RESERVE - SAFETY_MARGIN,
+        None => CONTEXT_WINDOW - OUTPUT_RESERVE - SAFETY_MARGIN,
+    }
+}
+
+/// One side of the change notice: the short name, the cards and the
+/// context, joined ("Swift, 2 cards, 262K context"). A missing card or
+/// context drops its part.
+fn describe_up(id: &UpIdentity) -> String {
+    let short =
+        crate::model_control::file_short_name(id.model_file.as_deref(), &id.model);
+    let mut parts = vec![short];
+    if let Some(cards) = id.cards {
+        parts.push(format!("{cards} card{}", if cards == 1 { "" } else { "s" }));
+    }
+    if let Some(context) = id.context {
+        parts.push(format!("{} context", crate::state::short_number(context)));
+    }
+    parts.join(", ")
+}
+
+/// The model-change watch (2026-12-31): it keeps the last up model and
+/// answers the notice text when a later up model differs (file, cards or
+/// context). The first read is the baseline — nothing shows — and the
+/// same model going off and on shows nothing, since only up reads reach
+/// it.
+#[derive(Default)]
+pub struct ModelChangeWatch {
+    last: Option<UpIdentity>,
+}
+
+impl ModelChangeWatch {
+    /// One up read: the notice text when the model changed, `None` on the
+    /// first read and when it did not.
+    pub fn observe(&mut self, now: &UpIdentity) -> Option<String> {
+        let prev = self.last.replace(now.clone())?;
+        let same = prev.model_file == now.model_file
+            && prev.cards == now.cards
+            && prev.context == now.context;
+        if same {
+            return None;
+        }
+        Some(format!(
+            "Model changed: {} (was {}).",
+            describe_up(now),
+            describe_up(&prev)
+        ))
+    }
+}
+
+/// The 2026-12-31 task: the notice the watch answers, with the summarizing
+/// sentence when the conversation on screen is over the new context's
+/// trigger: "This conversation will be summarized before its next answer."
+/// The conversation's tokens are the active session's `context_tokens`.
+pub fn change_notice(
+    watch: &mut ModelChangeWatch,
+    up: &UpIdentity,
+    conversation_tokens: Option<u64>,
+) -> Option<String> {
+    let text = watch.observe(up)?;
+    let over = conversation_tokens
+        .is_some_and(|tokens| tokens >= compact_trigger(up.context));
+    if over {
+        Some(format!(
+            "{text} This conversation will be summarized before its next answer."
+        ))
+    } else {
+        Some(text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ModelState, gpu_error_text, parse_models, should_read};
+    use super::{ModelChangeWatch, UpIdentity, change_notice, compact_trigger};
     use std::time::Duration;
+
+    /// An up identity from its parts (2026-12-31): the model id, file,
+    /// cards and context.
+    fn up(model: &str, file: Option<&str>, cards: Option<u32>, context: Option<u64>) -> UpIdentity {
+        UpIdentity {
+            model: model.into(),
+            model_file: file.map(Into::into),
+            cards,
+            context,
+        }
+    }
 
     /// The error text of a failed read: the first non-empty line, stdout
     /// first and then stderr; empty lines never win, and with no output at
@@ -543,5 +674,71 @@ mod tests {
                 context: Some(131072),
             }
         );
+    }
+
+    /// The 2026-12-31 task: a change from Swift on 2 cards to Libre on 1
+    /// shows the notice once; off and on with the same model shows none;
+    /// a long conversation adds the second sentence.
+    #[test]
+    fn model_change_watch_shows_once_and_reads_the_conversation() {
+        // Swift on 2 cards, 262K context.
+        let swift = up("qwen4-35b-a3b-nvfp4", Some("Swift-35B.gguf"), Some(2), Some(262_144));
+        // Libre on 1 card, 131K context.
+        let libre = up("qwen4-35b-a3b-nvfp4", Some("mistral-uncensored.gguf"), Some(1), Some(131_072));
+        let mut watch = ModelChangeWatch::default();
+
+        // The first read is the baseline: nothing shows.
+        assert_eq!(watch.observe(&swift), None);
+        // The same model again: nothing shows.
+        assert_eq!(watch.observe(&swift), None);
+        // Off and on with the same model: the watch only sees up reads, so
+        // observing the same model once more shows nothing.
+        assert_eq!(watch.observe(&swift), None);
+        // The change to Libre: the notice, once.
+        assert_eq!(
+            watch.observe(&libre),
+            Some("Model changed: Libre, 1 card, 131K context (was Swift, 2 cards, 262K context).".into())
+        );
+        // Observing Libre again: it is now the baseline, nothing shows.
+        assert_eq!(watch.observe(&libre), None);
+
+        // A long conversation adds the second sentence: over the new
+        // context's trigger (131072 -> 131072 - 2048 - 21504 = 107520).
+        let mut watch = ModelChangeWatch::default();
+        watch.observe(&swift);
+        let notice = change_notice(&mut watch, &libre, Some(120_000));
+        assert_eq!(
+            notice,
+            Some(
+                "Model changed: Libre, 1 card, 131K context (was Swift, 2 cards, 262K context). This conversation will be summarized before its next answer.".into()
+            )
+        );
+        // A short conversation: the base notice, no second sentence.
+        let mut watch = ModelChangeWatch::default();
+        watch.observe(&swift);
+        assert_eq!(
+            change_notice(&mut watch, &libre, Some(50_000)),
+            Some("Model changed: Libre, 1 card, 131K context (was Swift, 2 cards, 262K context).".into())
+        );
+        // No conversation sample: the base notice.
+        let mut watch = ModelChangeWatch::default();
+        watch.observe(&swift);
+        assert_eq!(
+            change_notice(&mut watch, &libre, None),
+            Some("Model changed: Libre, 1 card, 131K context (was Swift, 2 cards, 262K context).".into())
+        );
+    }
+
+    /// The compaction trigger rule (2026-12-31), the app's copy of
+    /// dsh-agent's effective_compact_at with given false.
+    #[test]
+    fn compact_trigger_follows_the_agent_rule() {
+        // A context under the default window: 82 percent of it.
+        assert_eq!(compact_trigger(Some(65_536)), 65_536 * 82 / 100);
+        // The default window and above: less the reserve and the margin.
+        assert_eq!(compact_trigger(Some(131_072)), 131_072 - 2_048 - 21_504);
+        assert_eq!(compact_trigger(Some(262_144)), 262_144 - 2_048 - 21_504);
+        // No context: the default window's trigger.
+        assert_eq!(compact_trigger(None), 131_072 - 2_048 - 21_504);
     }
 }
