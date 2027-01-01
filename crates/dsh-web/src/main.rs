@@ -6,6 +6,8 @@
 //!
 //! stdout: the focused text and the `[web_fetch]` render line (fetch), or numbered results and the
 //! `[web_search]` last line (search): `[web_search] engines used, engines failed and why, time`.
+//! A search without `--zh` whose query carries no Chinese text prints one note line just before
+//! that last line: only English was searched.
 //! stderr: one clear line on failure. fetch exits: 0 ok, 1 network/HTTP, 2 bad args, 3 body not text.
 //! search exits: 0 ok, 1 every engine failed, 2 bad args, 4 engines answered but found nothing.
 //! With `--zh` the rule covers both runs: 0 when at least one language has results; the
@@ -349,15 +351,10 @@ fn search_cmd(query: &str, max_results: usize, skip: Option<Engine>) -> Result<(
     let max_results = max_results.min(MAX_RESULTS_CAP);
     let run = gather(query, max_results, skip, &fetch_engine, &EN_PHASE1, &EN_PHASE2);
 
+    print!("{}", render_search(query, &run, max_results));
     if !run.lists.is_empty() {
-        let merged = merge_results(&run.lists);
-        let shown = merged.into_iter().take(max_results).collect::<Vec<_>>();
-        print_results(&shown);
-        print_last_line(&run.outcomes, run.elapsed);
         return Ok(());
     }
-
-    print_last_line(&run.outcomes, run.elapsed);
     let any_responded = run.outcomes.iter().any(|o| o.responded);
     if any_responded {
         // engines answered (2xx) but found nothing: exit 4
@@ -366,6 +363,29 @@ fn search_cmd(query: &str, max_results: usize, skip: Option<Engine>) -> Result<(
         // every engine failed: exit 1
         Err((1, "every engine failed".to_string()))
     }
+}
+
+/// The one line an English-only search prints just before the `[web_search]` line: only
+/// English was searched, so "no fix" is not yet a word the caller may use. A query that
+/// already carries Chinese text gets no note: the search was not an English one.
+const ENGLISH_ONLY_NOTE: &str =
+    "note: only English was searched; before you say that something has no fix, search again with --zh\n";
+
+/// The whole stdout of an English-only search, as text: the numbered list — when the
+/// engines answered with results — the note when the query is not Chinese, and the
+/// `[web_search]` line last, whether the search answered or failed.
+fn render_search(query: &str, run: &LangRun, max_results: usize) -> String {
+    let mut out = String::new();
+    if !run.lists.is_empty() {
+        let merged = merge_results(&run.lists);
+        let shown = merged.into_iter().take(max_results).collect::<Vec<_>>();
+        out.push_str(&results_text(&shown));
+    }
+    if !has_cjk(query) {
+        out.push_str(ENGLISH_ONLY_NOTE);
+    }
+    out.push_str(&last_line_text(&run.outcomes, run.elapsed));
+    out
 }
 
 /// The two-language search (`--zh`): both searches run at the same time, each with its own
@@ -551,10 +571,6 @@ fn results_text(shown: &[dsh_web::search::MergedResult]) -> String {
     out
 }
 
-fn print_results(shown: &[dsh_web::search::MergedResult]) {
-    print!("{}", results_text(shown));
-}
-
 fn last_line_text(outcomes: &[EngineOutcome], elapsed: Duration) -> String {
     let used: Vec<&str> = outcomes
         .iter()
@@ -576,10 +592,6 @@ fn last_line_text(outcomes: &[EngineOutcome], elapsed: Duration) -> String {
         if failed.is_empty() { "none".to_string() } else { failed.join(", ") },
         elapsed.as_secs_f64()
     )
-}
-
-fn print_last_line(outcomes: &[EngineOutcome], elapsed: Duration) {
-    print!("{}", last_line_text(outcomes, elapsed));
 }
 
 /// A parsed invocation.
@@ -863,6 +875,49 @@ mod tests {
              \x20  https://zh.example/b\n\
              \n\
              [web_search] engines used: exa; engines failed: none; time: 0.50s\n"
+        );
+    }
+
+    #[test]
+    fn english_search_prints_the_note_right_before_the_web_search_line() {
+        // with results: the note is the one line just before the [web_search] line
+        let text = render_search("gpui wayland paste", &english_run(), 8);
+        assert!(
+            text.ends_with(&format!(
+                "{ENGLISH_ONLY_NOTE}[web_search] engines used: keenable; engines failed: none; time: 1.00s\n"
+            )),
+            "{text}"
+        );
+        // found nothing / every engine failed: the note is still printed
+        let failed = LangRun {
+            outcomes: vec![bad(Engine::Keenable, "HTTP 503")],
+            lists: vec![],
+            list_engines: vec![],
+            elapsed: Duration::from_millis(300),
+        };
+        let text2 = render_search("another english query", &failed, 8);
+        assert!(
+            text2.ends_with(&format!(
+                "{ENGLISH_ONLY_NOTE}[web_search] engines used: none; engines failed: keenable (HTTP 503); time: 0.30s\n"
+            )),
+            "{text2}"
+        );
+    }
+
+    #[test]
+    fn zh_search_prints_no_note() {
+        let text = render_bilingual(&english_run(), &chinese_run(), "查询", 8);
+        assert!(!text.contains("only English was searched"), "{text}");
+    }
+
+    #[test]
+    fn a_chinese_query_without_zh_prints_no_note() {
+        let text = render_search("gpui 粘贴 无效", &english_run(), 8);
+        assert!(!text.contains("only English was searched"), "{text}");
+        // the [web_search] line stays the last one
+        assert!(
+            text.ends_with("[web_search] engines used: keenable; engines failed: none; time: 1.00s\n"),
+            "{text}"
         );
     }
 
