@@ -3,6 +3,7 @@ use gpui_kit::component::SemanticThemeTokens;
 use gpui_kit::component::input::Paste as InputPaste;
 
 mod attachment_cards;
+mod model_menu;
 mod popup_view;
 mod task_cards;
 use attachment_cards::{attachment_card, attachment_thumb, PathTooltip};
