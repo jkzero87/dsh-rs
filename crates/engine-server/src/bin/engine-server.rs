@@ -359,8 +359,11 @@ fn driver_loop(
         // still waiting for an answer, so send one last piece carrying the
         // error before the sender drops. A failed send is ignored: the
         // client may have left. No [DONE] follows this piece.
+        // 2026-12-31: a fatal ERR line (a broken card) ends the engine too —
+        // the error still reaches the client, then the death path below takes
+        // the server out with code 3.
         if let Err(e) = &result {
-            if !driver.engine_gone() {
+            if !driver.engine_gone() || driver.engine_fatal() {
                 let _ = pieces.blocking_send(Bytes::from(error_chunk(&e.to_string())));
             }
         }

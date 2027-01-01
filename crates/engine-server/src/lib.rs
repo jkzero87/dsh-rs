@@ -93,6 +93,11 @@ struct Inner {
     /// stdin failed): the server exits non-zero once the bodies in flight
     /// have ended.
     engine_gone: AtomicBool,
+    /// 2026-12-31: set when an engine ERR line named a broken card
+    /// ([`is_fatal_engine_error`]): the engine process is stopped and the
+    /// server takes its dead-engine path — the error still reaches the
+    /// client, then the server exits with code 3.
+    engine_fatal: AtomicBool,
     /// Close a thought that only repeats itself ([`Driver::set_think_stop`]).
     think_stop: AtomicBool,
     /// The engine's INFO line carries more_grammar=1: a run after a MORE goes
@@ -163,6 +168,20 @@ fn is_diag(line: &str) -> bool {
         ]
         .iter()
         .any(|p| line.starts_with(p))
+}
+
+/// 2026-12-31: the ERR lines that mean the engine itself is broken, not
+/// just this request — a broken card answers "ERR prefill indexer: ... the
+/// batch ends past the capacity" and every later request answers "ERR
+/// zeroing slot 0's state: an illegal memory access was encountered". Such
+/// a line ends the engine process too: the server takes its existing path
+/// for a dead engine and exits with code 3, which `tools/engine_watch.sh`
+/// restarts on. Any other ERR line keeps the server alive, as today.
+fn is_fatal_engine_error(line: &str) -> bool {
+    line.starts_with("ERR")
+        && (line.contains("illegal memory access was encountered")
+            || line.contains("unspecified launch failure")
+            || line.contains("uncorrectable ECC error"))
 }
 
 /// Fires any first-BT waiter still waiting when a chat() ends on any path, so
@@ -318,6 +337,7 @@ impl Driver {
                 stderr: stderr_log,
                 active_run: Mutex::new(None),
                 engine_gone: AtomicBool::new(false),
+                engine_fatal: AtomicBool::new(false),
                 think_stop: AtomicBool::new(false),
                 slices,
             }),
@@ -554,6 +574,12 @@ impl Driver {
                     *active = None;
                 }
                 let _ = self.write(format!("PFREE {handle}\n").as_bytes());
+                // 2026-12-31: an ERR line that names a broken card ends the
+                // engine too — the error reaches the client first, then the
+                // server takes its dead-engine path.
+                if is_fatal_engine_error(&line) {
+                    self.kill_engine();
+                }
                 return Err(io::Error::other(line));
             }
             if let Ok(mut last) = self.inner.last_engine_line.lock() {
@@ -816,6 +842,27 @@ impl Driver {
         self.inner.engine_gone.load(Ordering::SeqCst)
     }
 
+    /// 2026-12-31: true once an engine ERR line named a broken card
+    /// ([`is_fatal_engine_error`]): the engine process is stopped and the
+    /// server takes its dead-engine path — the error reached the client
+    /// first, then the server exits with code 3.
+    pub fn engine_fatal(&self) -> bool {
+        self.inner.engine_fatal.load(Ordering::SeqCst)
+    }
+
+    /// 2026-12-31: stop the engine process on a fatal ERR line ([`is_fatal_engine_error`]):
+    /// flag it, record the death so the server takes its dead-engine path,
+    /// and kill the child. The reader thread ends on the stdout the process
+    /// closes; [`Inner::drop`]'s QUIT then has no child left to wait on.
+    fn kill_engine(&self) {
+        self.inner.engine_fatal.store(true, Ordering::SeqCst);
+        self.inner.engine_gone.store(true, Ordering::SeqCst);
+        if let Ok(Some(mut child)) = self.inner.child.lock().map(|mut c| c.take()) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     /// The engine's last stderr lines (at most `n`), for the death report.
     /// Every line was forwarded to the server's stderr as it arrived; at most
     /// the last 200 are kept.
@@ -897,6 +944,11 @@ impl Driver {
             // E5h: an ERR line ends the request where it lands. No slot
             // exists yet in this phase, so there is nothing to free.
             if line.starts_with("ERR") {
+                // 2026-12-31: an ERR line that names a broken card ends the
+                // engine too.
+                if is_fatal_engine_error(&line) {
+                    self.kill_engine();
+                }
                 return Err(io::Error::other(line));
             }
             if let Some(rest) = line.strip_prefix("PROMPT ERR ") {
@@ -931,6 +983,11 @@ impl Driver {
             // An ERR line ends the request where it lands; nothing is held
             // yet in this phase, so there is nothing to free.
             if line.starts_with("ERR") {
+                // 2026-12-31: an ERR line that names a broken card ends the
+                // engine too.
+                if is_fatal_engine_error(&line) {
+                    self.kill_engine();
+                }
                 return Err(io::Error::other(line));
             }
             if line.starts_with("IMAGE ERR") {
@@ -968,6 +1025,11 @@ impl Driver {
             // E5h: an ERR line ends the request where it lands (the caller
             // frees the slot and returns the error with the line's text).
             if line.starts_with("ERR") {
+                // 2026-12-31: an ERR line that names a broken card ends the
+                // engine too.
+                if is_fatal_engine_error(&line) {
+                    self.kill_engine();
+                }
                 return Err(io::Error::other(line));
             }
             if let Some(rest) = line.strip_prefix(prefix.as_str()) {
@@ -1010,7 +1072,13 @@ impl Driver {
             return Ok(Some(ids));
         }
         if line.starts_with("ERR") {
-            // The engine refused: the caller ends the reply as today.
+            // The engine refused: the caller ends the reply as today —
+            // unless the line names a broken card (2026-12-31), which ends
+            // the engine too.
+            if is_fatal_engine_error(&line) {
+                self.kill_engine();
+                return Err(io::Error::other(line));
+            }
             return Ok(None);
         }
         Err(io::Error::other(format!(
