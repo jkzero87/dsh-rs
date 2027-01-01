@@ -44,7 +44,9 @@ static HOME_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::ne
 
 /// The home folder, or an empty path when `HOME` is unset. The tests of
 /// the agents change point it at a fake folder with [`HomeOverride`].
-fn home() -> PathBuf {
+/// `pub(crate)` since the model list task (Juan 2027-01-01): `model_list`
+/// reads it from its own module.
+pub(crate) fn home() -> PathBuf {
     if let Ok(guard) = HOME_OVERRIDE.read() {
         if let Some(home) = guard.clone() {
             return home;

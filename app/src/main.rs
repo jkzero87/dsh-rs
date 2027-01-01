@@ -98,6 +98,10 @@ mod yinyang;
 // from there the model starts and stops.
 mod model_control;
 mod model_run;
+// The model list task (Juan 2027-01-01): the models the menu shows come
+// from ~/.config/dsh-rs/models; the model in use is written to
+// ~/.config/dsh-rs/model before the start.
+mod model_list;
 // Close-card task (Juan 2026-12-31): the one close function and the
 // confirmation card over the window.
 mod close;
