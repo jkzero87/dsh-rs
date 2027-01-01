@@ -299,6 +299,7 @@ fn fake_api(fake: &mut Fake) -> (engine_core::E5Api, *mut Fake) {
         cells_drop: None,
         set_history: None,
         vram_keep: None,
+        logit_bias: None,
     };
     (api, ptr)
 }

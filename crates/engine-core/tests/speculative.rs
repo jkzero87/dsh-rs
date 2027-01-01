@@ -441,6 +441,7 @@ fn fake_api(fake: &mut Strict) -> (E5Api, *mut Strict) {
         cells_drop: None,
         set_history: None,
         vram_keep: None,
+        logit_bias: None,
     };
     (api, ptr)
 }

@@ -5,7 +5,7 @@
 
 use engine_core::{serve, Engine, E5Api, E5Sampling};
 use engine_tokenizer::Tokenizer;
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::io::{BufRead as _, Read as _};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
@@ -82,6 +82,19 @@ struct Fake {
     grammar_refuses: Option<i32>,
     /// How many times grammar_end ran on this fake, in order: one run ends the grammar once.
     grammar_ends: usize,
+    /// What the api saw from the run, in order: a decode window and the word penalty calls (Some: set with the
+    /// list, None: cleared).
+    calls: Vec<FakeCall>,
+    /// When up, the next decode fails: the error text is `error`'s.
+    fail_decode: bool,
+}
+
+/// What the run saw from the api, in order: one decode window, or the word penalty set (`Some` with the list)
+/// or cleared (`None`).
+#[derive(Debug, Clone, PartialEq)]
+enum FakeCall {
+    Decode,
+    Bias(Option<String>),
 }
 
 extern "C" fn fake_prepare(ctx: *mut c_void, _slot: i32) -> i32 {
@@ -201,7 +214,12 @@ extern "C" fn fake_decode(
 ) -> i32 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
+    if fake.fail_decode {
+        fake.error = "the fake cannot decode".to_string();
+        return 1;
+    }
     fake.decode_count += 1;
+    fake.calls.push(FakeCall::Decode);
     // SAFETY: sampling is null or one E5Sampling the caller owns for the call.
     fake.samplings.push(if sampling.is_null() {
         None
@@ -420,6 +438,21 @@ extern "C" fn fake_capture_rows(
     1
 }
 
+/// The fake word penalty: it records the list (null: the call cleared it) and answers ok; the fake parses
+/// nothing, like the test's own eye on the list.
+extern "C" fn fake_logit_bias(ctx: *mut c_void, _slot: i32, list: *const c_char) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    // SAFETY: list is null or a NUL-terminated string the caller owns for the call.
+    let text = if list.is_null() {
+        None
+    } else {
+        Some(unsafe { CStr::from_ptr(list) }.to_string_lossy().into_owned())
+    };
+    fake.calls.push(FakeCall::Bias(text));
+    0
+}
+
 extern "C" fn fake_last_error(ctx: *mut c_void) -> *const c_char {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
@@ -483,6 +516,7 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         cells_drop: None,
         set_history: None,
         vram_keep: None,
+        logit_bias: Some(fake_logit_bias),
     };
     (api, ptr)
 }
@@ -511,6 +545,8 @@ fn fake_with(emit: Vec<i32>) -> Fake {
         grammar_scans: Vec::new(),
         grammar_refuses: None,
         grammar_ends: 0,
+        calls: Vec::new(),
+        fail_decode: false,
     }
 }
 
@@ -667,11 +703,19 @@ fn spawn_serve(fake: &mut Fake) -> (mpsc::Sender<Vec<u8>>, Lines, std::thread::J
     (cmd_tx, Lines { rx: out_rx, acc: Vec::new() }, handle)
 }
 
-/// The two start lines every serve prints, over the given context.
+/// The two start lines every serve prints, over the given context: the fake carries the logit_bias call, so
+/// the INFO line carries the vocabulary size the word bias test suite's engine-server checks against.
 fn check_start(lines: &mut Lines, context: &str) {
     check_line(
         &lines.next(),
-        &["INFO", &format!("context={context}"), "batch_slots=1", "engine=dsh-e5", "more_grammar=1"],
+        &[
+            "INFO",
+            &format!("logit_bias={VOCAB}"),
+            &format!("context={context}"),
+            "batch_slots=1",
+            "engine=dsh-e5",
+            "more_grammar=1",
+        ],
     );
     check_line(&lines.next(), &["READY", context, "stop"]);
 }
@@ -716,6 +760,14 @@ fn image_pad_id() -> i32 {
     let mut counter = Tokenizer::load(tokenizer_dir()).expect("the tokenizer loads");
     let literal = counter.encode([("<|image_pad|>", true)].into_iter());
     assert_eq!(literal.len(), 1, "<|image_pad|> is one token in this vocabulary");
+    literal[0] as i32
+}
+
+/// The `</think>` id: one special segment in this vocabulary, the way serve looks it up at start.
+fn think_close_id() -> i32 {
+    let mut counter = Tokenizer::load(tokenizer_dir()).expect("the tokenizer loads");
+    let literal = counter.encode([("</think>", true)].into_iter());
+    assert_eq!(literal.len(), 1, "</think> is one token in this vocabulary");
     literal[0] as i32
 }
 
@@ -1636,4 +1688,168 @@ fn the_grammar_never_sees_a_negative_id() {
         .join()
         .expect("the serve thread ends")
         .expect("serve ends well");
+}
+
+/// The word penalty (logit_bias=LIST): the key sets it before the run and the run's end clears it - a stop
+/// included - while a request without the key never reaches the call at all. The fake has no drafter, so
+/// every window holds one token; the calls are read after the serve thread ends, when every call landed.
+#[test]
+fn word_bias_sets_on_the_key_and_leaves_at_the_end_of_the_request() {
+    let body = "a <|im_start|> b";
+    let n = encode_body(body).len();
+    let body2 = "a b c";
+    let n2 = encode_body(body2).len();
+    let mut fake = fake_with(vec![EOS]);
+    let (cmd_tx, mut lines, serve_handle) = spawn_serve(&mut fake);
+    check_start(&mut lines, "4096");
+
+    // Without the key: the run goes and no word penalty call happens at all.
+    cmd_tx.send(prompt_cmd(body)).expect("the command goes through");
+    check_line(&lines.next(), &["PROMPT", "1", &n.to_string()]);
+    cmd_tx.send(b"BGEN 0 10 #1\n".to_vec()).expect("the command goes through");
+    check_run_lines(&mut lines, n);
+    assert!(
+        !fake.calls.iter().any(|call| matches!(call, FakeCall::Bias(_))),
+        "no key, no call"
+    );
+    fake.calls.clear();
+
+    // With the key: the set comes before the run's only window and the clear after it; the run ends with
+    // stop, and the clear is the request's end.
+    let list = "5:-4,7:-2";
+    cmd_tx.send(prompt_cmd(body2)).expect("the command goes through");
+    check_line(&lines.next(), &["PROMPT", "2", &n2.to_string()]);
+    cmd_tx
+        .send(format!("BGEN 0 10 logit_bias={list} #2\n").into_bytes())
+        .expect("the command goes through");
+    check_run_lines(&mut lines, n2);
+
+    // End of input: serve ends well; then the calls are whole.
+    cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
+    drop(cmd_tx);
+    serve_handle
+        .join()
+        .expect("the serve thread ends")
+        .expect("serve ends well");
+    assert_eq!(
+        fake.calls,
+        vec![
+            FakeCall::Bias(Some(list.to_string())),
+            FakeCall::Decode,
+            FakeCall::Bias(None),
+        ],
+        "set before the run, cleared at its stop"
+    );
+}
+
+/// The penalty holds only while the model thinks: when the thinking's end token is kept in a window, the
+/// clear comes before the windows that follow it. The fake has no drafter, so one token is one window.
+#[test]
+fn word_bias_leaves_when_the_end_of_the_thinking_is_kept() {
+    let body = "a b";
+    let n = encode_body(body).len();
+    let tag = think_close_id();
+    let mut fake = fake_with(vec![100, tag, 102, EOS]);
+    let (cmd_tx, mut lines, serve_handle) = spawn_serve(&mut fake);
+    check_start(&mut lines, "4096");
+
+    cmd_tx.send(prompt_cmd(body)).expect("the command goes through");
+    check_line(&lines.next(), &["PROMPT", "1", &n.to_string()]);
+    let list = "5:-4";
+    cmd_tx
+        .send(format!("BGEN 0 10 logit_bias={list} #1\n").into_bytes())
+        .expect("the command goes through");
+
+    // The run: one token per window - 100, the thinking's end, 102 and the end token.
+    check_line(&lines.next(), &["RESUME", "0", &n.to_string(), "10"]);
+    check_line(
+        &lines.next(),
+        &["DONE", "0", &n.to_string(), "<ms>", "0.0", "length", "0", "0", "0", "0", "0", "0", "0", "0.0", &n.to_string(), "0", "0", "<ms>"],
+    );
+    check_line(&lines.next(), &["BADM", "0", "2"]);
+    check_line(&lines.next(), &["BT", "0", "100"]);
+    check_line(&lines.next(), &["BT", "0", &tag.to_string()]);
+    check_line(&lines.next(), &["BT", "0", "102"]);
+    check_line(&lines.next(), &["BT", "0", &EOS.to_string()]);
+    check_line(&lines.next(), &["BDONE", "0", "4", "stop", "<ms>", "0", "0", "4", "0", "0", "0", "0"]);
+
+    // End of input: serve ends well; then the calls are whole: the set came before the first window, the
+    // clear right after the window that kept the thinking's end, and the two windows that follow it decoded
+    // without it.
+    cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
+    drop(cmd_tx);
+    serve_handle
+        .join()
+        .expect("the serve thread ends")
+        .expect("serve ends well");
+    assert_eq!(
+        fake.calls,
+        vec![
+            FakeCall::Bias(Some(list.to_string())),
+            FakeCall::Decode,
+            FakeCall::Decode,
+            FakeCall::Bias(None),
+            FakeCall::Decode,
+            FakeCall::Decode,
+        ],
+        "the penalty left with the thinking's end, before the windows that follow"
+    );
+}
+
+/// An engine error ends the run: the penalty leaves too, and a request without the key that follows never
+/// sees it. The PMATCH reply is the barrier: it answers once the worker ended the errored request.
+#[test]
+fn word_bias_leaves_after_an_error() {
+    let body = "a b";
+    let n = encode_body(body).len();
+    let mut fake = fake_with(vec![EOS]);
+    fake.fail_decode = true;
+    let (cmd_tx, mut lines, serve_handle) = spawn_serve(&mut fake);
+    check_start(&mut lines, "4096");
+
+    cmd_tx.send(prompt_cmd(body)).expect("the command goes through");
+    check_line(&lines.next(), &["PROMPT", "1", &n.to_string()]);
+    let list = "5:-4";
+    cmd_tx
+        .send(format!("BGEN 0 10 logit_bias={list} #1\n").into_bytes())
+        .expect("the command goes through");
+    check_line(&lines.next(), &["RESUME", "0", &n.to_string(), "10"]);
+    check_line(
+        &lines.next(),
+        &["DONE", "0", &n.to_string(), "<ms>", "0.0", "length", "0", "0", "0", "0", "0", "0", "0", "0.0", &n.to_string(), "0", "0", "<ms>"],
+    );
+    check_line(&lines.next(), &["BADM", "0", "2"]);
+    assert_eq!(lines.next(), "ERR the fake cannot decode", "the run ends with the engine's error");
+
+    // The barrier: the worker answers PMATCH once the errored request ended, penalty and all.
+    cmd_tx.send(b"PMATCH 1\n".to_vec()).expect("the command goes through");
+    assert!(lines.next().starts_with("PMATCH 1 "), "the barrier answers");
+    assert_eq!(
+        fake.calls,
+        vec![FakeCall::Bias(Some(list.to_string())), FakeCall::Bias(None)],
+        "the penalty left at the end of the errored request"
+    );
+
+    // The loop goes on: a request without the key runs - the errored one left no conversation to reuse -
+    // and never calls the penalty.
+    fake.fail_decode = false;
+    cmd_tx.send(b"BGEN 0 10 #1\n".to_vec()).expect("the command goes through");
+    check_run_lines(&mut lines, n);
+
+    // End of input: serve ends well; then the calls are whole.
+    cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
+    drop(cmd_tx);
+    serve_handle
+        .join()
+        .expect("the serve thread ends")
+        .expect("serve ends well");
+    assert_eq!(
+        fake.calls,
+        vec![
+            FakeCall::Bias(Some(list.to_string())),
+            FakeCall::Bias(None),
+            FakeCall::Decode,
+        ],
+        "the errored request left no penalty for the one that follows"
+    );
 }

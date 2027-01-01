@@ -112,6 +112,10 @@ struct HeldPrompt {
     /// Where the reply starts in `ids`: the length of the prompt as PROMPT gave it. MORE appends past it.
     reply_from: usize,
     images: PromptImages,
+    /// The thinking of this handle ended in an earlier run: its end token was kept, drawn in a run or appended
+    /// by a MORE's text. The word penalty never sets on a later run of the handle, and the answer goes on
+    /// without it.
+    thinking_over: bool,
 }
 
 /// The images of one PROMPT: `None` keys (no `images=` header) leave the ids as they are. Otherwise each key is
@@ -381,9 +385,15 @@ where
 {
     engine.prepare(0)?;
     // more_grammar=1: a run after a MORE carries the grammar on from where the reply was, so a caller may cut a
-    // reply anywhere and go on.
-    reply(&mut writer, &format!("INFO context={context} batch_slots=1 engine=dsh-e5 more_grammar=1"))
-        .map_err(|e| format!("serve: cannot write stdout: {e}"))?;
+    // reply anywhere and go on. logit_bias=<n_vocab>: the engine carries the word penalty call (e5_api.h's
+    // logit_bias), the vocabulary size a request's list is checked against - the word Basalt's own print_info
+    // prints. A missing call leaves the line as today.
+    let mut info = String::from("INFO");
+    if engine.has_logit_bias() {
+        info.push_str(&format!(" logit_bias={}", engine.n_vocab()));
+    }
+    info.push_str(&format!(" context={context} batch_slots=1 engine=dsh-e5 more_grammar=1"));
+    reply(&mut writer, &info).map_err(|e| format!("serve: cannot write stdout: {e}"))?;
     reply(&mut writer, &format!("READY {context} stop"))
         .map_err(|e| format!("serve: cannot write stdout: {e}"))?;
 
@@ -433,6 +443,18 @@ where
             None
         }
     };
+    // The thinking's end token id, looked up once too, the way the stop rule looks `<|im_start|>` up:
+    // "</think>" as a special segment, exactly one token. None when the tokenizer lacks it: then the loop
+    // cannot see the end of the thinking in a reply, the word penalty holds for the whole run and leaves at
+    // its end.
+    let think_close_id: Option<i32> = {
+        let made = tokenizer.encode([("</think>", true)].into_iter());
+        if made.len() == 1 {
+            i32::try_from(made[0]).ok()
+        } else {
+            None
+        }
+    };
 
     while write_ok {
         let command = match idle_vram_mib {
@@ -469,7 +491,12 @@ where
                 let prompt = match encode_prompt(tokenizer, &plain, &cuts, &body)
                     .and_then(|ids| with_images(ids, images.as_deref(), &mut cache, image_pad_id))
                 {
-                    Ok((ids, images)) => HeldPrompt { reply_from: ids.len(), ids, images },
+                    Ok((ids, images)) => HeldPrompt {
+                        reply_from: ids.len(),
+                        ids,
+                        images,
+                        thinking_over: false,
+                    },
                     // The driver reads a PROMPT reply or a PROMPT ERR; a plain ERR here would hang it.
                     Err(text) => {
                         send(
@@ -605,6 +632,12 @@ where
                             .clone();
                         prompt.ids.extend_from_slice(&last.tokens[..kept]);
                         prompt.ids.extend_from_slice(&ids);
+                        // The added text's ids carry the thinking's end (the driver closed the thought with
+                        // its wrap text): the handle's thinking is over, and no later run of the handle sets
+                        // the word penalty.
+                        if think_close_id.is_some_and(|id| ids.contains(&id)) {
+                            prompt.thinking_over = true;
+                        }
                         let n = prompt.ids.len();
                         held.insert(handle, prompt);
                         last_run.as_mut().expect("MORE checked the last run").more_done = true;
@@ -671,6 +704,27 @@ where
                     },
                     None => false,
                 };
+                // The word penalty (logit_bias=LIST): set before the run, while the handle's thinking is not
+                // over yet. A bad list answers ERR BGEN like the other keys, and a missing call is a refusal of
+                // the same line. The penalty holds only while the model thinks: it leaves when the end of the
+                // thinking is kept (the run's event below) and at the end of every request.
+                let mut bias_on = false;
+                let mut thinking_over_now = false;
+                if let Some(list) = bias_of(&keys) {
+                    if !prompt.thinking_over {
+                        match engine.set_word_bias(0, Some(list)) {
+                            Ok(()) => bias_on = true,
+                            Err(why) => {
+                                send(
+                                    &mut writer,
+                                    &mut write_ok,
+                                    &format!("ERR BGEN {handle}: logit_bias: {}", oneline(&why)),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let n = input.len();
                 let cap = max.min(context - n as i64).max(0) as usize;
                 let stops = match &stop_ids {
@@ -719,6 +773,16 @@ where
                             send(&mut writer, &mut write_ok, "BADM 0 2");
                         }
                         Event::Tokens(ids) => {
+                            // The end of the thinking kept in the window: the word penalty leaves at once, the
+                            // draws that follow go on without it, and the handle's thinking is over - no later
+                            // run of the handle sets it again.
+                            if bias_on && think_close_id.is_some_and(|id| ids.contains(&id)) {
+                                bias_on = false;
+                                thinking_over_now = true;
+                                if let Err(why) = engine.set_word_bias(0, None) {
+                                    eprintln!("e5: cannot clear the word penalty: {}", oneline(&why));
+                                }
+                            }
                             let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
                             send(&mut writer, &mut write_ok, &format!("BT 0 {}", ids.join(" ")));
                         }
@@ -775,6 +839,20 @@ where
                         eprintln!("e5: error {}", oneline(&text));
                         // The run never ended: MORE has no last run to extend.
                         last_run = None;
+                    }
+                }
+                // The penalty holds only while the model thinks: it leaves at the end of every request too - a
+                // stop, a length, a cancel or an error - so no other request inherits it.
+                if bias_on {
+                    if let Err(why) = engine.set_word_bias(0, None) {
+                        eprintln!("e5: cannot clear the word penalty: {}", oneline(&why));
+                    }
+                }
+                // The thinking ended in the run (its end token was kept): the handle's later runs go on
+                // without the penalty, even when their keys carry the list.
+                if thinking_over_now {
+                    if let Some(prompt) = held.get_mut(&handle) {
+                        prompt.thinking_over = true;
                     }
                 }
                 // A parked one that is a prefix of the conversation now live is dropped: the run read past it.
@@ -1240,10 +1318,16 @@ fn grammar_of(keys: &str) -> Option<&str> {
     keys.split_whitespace().find_map(|word| word.strip_prefix("grammar="))
 }
 
+/// The value of the `logit_bias=` key as it came: the word penalty list the BGEN carries, passed on to the
+/// engine's logit_bias call (parse_logit_bias on the C side). None when the keys carry no logit_bias.
+fn bias_of(keys: &str) -> Option<&str> {
+    keys.split_whitespace().find_map(|word| word.strip_prefix("logit_bias="))
+}
+
 /// The sampling the BGEN keys ask for, or the `<key>: <why>` of the first bad key. The five keys are
 /// temperature, top_p, top_k, min_p and seed; absent ones keep today's defaults: temperature 0 (greedy),
-/// top_p 1, top_k 0, min_p 0 and no seed. `clip` is accepted silently and `grammar` is read by the BGEN
-/// branch; any other key that would change the text is ignored, with one notice per key on stderr (`noticed`
+/// top_p 1, top_k 0, min_p 0 and no seed. `clip` is accepted silently, and `grammar` and `logit_bias` are read
+/// by the BGEN branch; any other key that would change the text is ignored, with one notice per key on stderr (`noticed`
 /// is the process's set of noticed keys). A temperature of 0 or less leaves the run greedy: `None`, the calls
 /// it always made.
 fn sampling_of(keys: &str, noticed: &mut HashSet<String>) -> Result<Option<Sampling>, String> {
@@ -1261,7 +1345,8 @@ fn sampling_of(keys: &str, noticed: &mut HashSet<String>) -> Result<Option<Sampl
             "min_p" => min_p = Some(value.parse().map_err(|_| "min_p: not a number".to_string())?),
             "seed" => seed = Some(value.parse().map_err(|_| "seed: not a number".to_string())?),
             "clip" => {}
-            "grammar" => {} // the BGEN branch reads the value and passes it to grammar_begin
+            "grammar" => {}   // the BGEN branch reads the value and passes it to grammar_begin
+            "logit_bias" => {} // the BGEN branch reads the list and sets the word penalty
             _ => {
                 if noticed.insert(name.to_string()) {
                     eprintln!(

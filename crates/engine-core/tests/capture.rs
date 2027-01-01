@@ -191,6 +191,7 @@ fn fake_api(fake: &mut Fake) -> E5Api {
         cells_drop: None,
         set_history: None,
         vram_keep: None,
+        logit_bias: None,
     }
 }
 

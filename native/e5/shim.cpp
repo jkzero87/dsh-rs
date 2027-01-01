@@ -6,6 +6,7 @@
 
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/logit_bias.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
@@ -37,6 +38,10 @@ struct ShimCtx {
     std::optional<basalt::program::grammar::PackVocab> vocab;
     std::unique_ptr<basalt::program::grammar::Guard> guard;
     std::vector<float> image_rows;
+    // The word penalty of the last set call: the parsed bias, kept here because the upload to the card is
+    // asynchronous on the sampling stream (Basalt's own loop keeps req_bias for the whole request the same
+    // way). The next set or the clear replaces it.
+    std::vector<float> logit_bias;
     // capture mode: the hook is installed, the rows appended so far, the first position kept, the floats each row
     // holds and the hook's own error (a call whose pos does not continue the last one)
     bool capture = false;
@@ -287,6 +292,27 @@ int32_t shim_vram_keep(void* vctx, int32_t slot, int64_t mib, int64_t* expert_sl
         const basalt::model::Result r = s.set_vram_reserve(mib, slots);
         if (r.ok()) *expert_slots = slots;
         return r;
+    });
+}
+
+/// The word penalty of the slot: Basalt's own parse_logit_bias turns the request's list into one bias per
+/// vocabulary entry, and set_logit_bias keeps it on the session's draws - the window draws read it through
+/// draws_.bias() and a grammar redraw with no bias of its own keeps it (verify/sampling.cpp's sp = sampling_).
+/// Null clears it; a model that takes no bias answers NotImplemented, which is an error with its text.
+int32_t shim_logit_bias(void* vctx, int32_t slot, const char* list) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    return on_session(ctx, slot, [&ctx, list](basalt::model::ModelSession& s) {
+        if (list == nullptr) {
+            ctx.logit_bias.clear();
+            return s.set_logit_bias(nullptr);
+        }
+        const int32_t n_vocab = static_cast<int32_t>(ctx.started->model->desc().n_vocab);
+        std::string why;
+        if (!basalt::core::parse_logit_bias(list, n_vocab, ctx.logit_bias, why)) {
+            ctx.logit_bias.clear();
+            return basalt::model::Result{basalt::model::Status::Error, why};
+        }
+        return s.set_logit_bias(ctx.logit_bias.data());
     });
 }
 
@@ -809,6 +835,7 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     api.cells_drop = &shim_cells_drop;
     api.set_history = &shim_set_history;
     api.vram_keep = &shim_vram_keep;
+    api.logit_bias = &shim_logit_bias;
     return e5_main(&api);
 }
 

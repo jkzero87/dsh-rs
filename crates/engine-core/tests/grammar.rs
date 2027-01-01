@@ -526,6 +526,7 @@ fn fake_api(fake: &mut GFake) -> (E5Api, *mut GFake) {
         cells_drop: None,
         set_history: None,
         vram_keep: None,
+        logit_bias: None,
     };
     (api, ptr)
 }
@@ -859,6 +860,7 @@ fn sfake_api(fake: &mut SFake) -> (E5Api, *mut SFake) {
         cells_drop: None,
         set_history: None,
         vram_keep: None,
+        logit_bias: None,
     };
     (api, ptr)
 }

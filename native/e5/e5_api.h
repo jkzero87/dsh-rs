@@ -140,6 +140,9 @@ typedef struct E5Api {
                                                      ///< below the mark the expert cache shrinks until the
                                                      ///< startup reserve is free again; *expert_slots the cache's
                                                      ///< slots after the call
+    int32_t (*logit_bias)(void*, int32_t slot, const char* list);
+    ///< sets or clears the word penalty of `slot`: `list` (`id:value,id:value`) sets it for the draws that
+    ///< follow, null clears it; a missing call means the engine takes no word penalty
 } E5Api;
 
 /// Drives the generation over the api's sessions. Returns 0 when ok; on an error its text goes to stderr and the

@@ -143,6 +143,9 @@ pub struct E5Api {
     /// The idle engine keeps `mib` MiB of VRAM free on `slot`: below the mark the expert cache shrinks until the
     /// startup reserve is free again; `expert_slots` the cache's slots after the call.
     pub vram_keep: Option<unsafe extern "C" fn(*mut c_void, i32, i64, *mut i64) -> i32>,
+    /// Sets or clears the word penalty of `slot`: `list` (`id:value,id:value`) sets it for the draws that follow,
+    /// null clears it. A missing call means the engine takes no word penalty.
+    pub logit_bias: Option<unsafe extern "C" fn(*mut c_void, i32, *const c_char) -> i32>,
 }
 
 /// What `Engine::capture_rows` gave: the rows the drafter's hook collected, their first position and the floats
@@ -198,6 +201,11 @@ impl Engine {
     /// The context the engine holds.
     pub fn max_context(&self) -> i64 {
         self.api.max_context
+    }
+
+    /// Whether the engine carries the `logit_bias` call: a missing call means the engine takes no word penalty.
+    pub fn has_logit_bias(&self) -> bool {
+        self.api.logit_bias.is_some()
     }
 
     /// The text the engine left in `last_error` after a call that failed.
@@ -935,6 +943,34 @@ impl Engine {
             return Err(self.error_text());
         }
         Ok(CapturedRows { pos, n, width })
+    }
+
+    /// Sets (`Some(list)`, `id:value,id:value`) or clears (`None`) the word penalty of `slot`: the penalty adds to
+    /// the logits of the draws that follow on the session, the grammar redraws included. A missing call is the
+    /// error text; the engine's own refusal (a list outside its rules) comes from its `last_error`.
+    pub fn set_word_bias(&self, slot: i32, list: Option<&str>) -> Result<(), String> {
+        let logit_bias = self
+            .api
+            .logit_bias
+            .ok_or_else(|| "the engine carries no logit_bias call".to_string())?;
+        // The C side takes the list as a NUL-terminated string: the caller's &str is copied into one, and the
+        // copy outlives the call.
+        let owned;
+        let list_ptr = match list {
+            Some(text) => {
+                owned = std::ffi::CString::new(text)
+                    .map_err(|_| "logit_bias: the list carries a NUL byte".to_string())?;
+                owned.as_ptr()
+            }
+            None => std::ptr::null(),
+        };
+        // SAFETY: list is null or the caller's own NUL-terminated copy, which the call only reads over this call;
+        // the call checks the slot and catches every C++ exception; ctx stays alive for the call.
+        let code = unsafe { logit_bias(self.api.ctx, slot, list_ptr) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(())
     }
 }
 
