@@ -16,8 +16,13 @@
 //! other task is not reviewed — and "READ: path#name, path#name", the code
 //! the task needs: [`crate::kit::item`] finds each item in the repo, the
 //! code goes after the text of the task and before the RULES text under
-//! "CODE YOU NEED", and a spec that cannot be read is an Err "TASK n:
-//! <reason>", so a task with missing code never starts. Tasks may share files: they are
+//! "CODE YOU NEED". In [`plan`], the request divided by a person, a spec
+//! that cannot be read is an Err "TASK n: <reason>", so a task with missing
+//! code never starts; in [`cut`], the planner's answer, a spec that cannot
+//! be read is skipped with one line on stderr, "dsh-pair: TASK n: READ
+//! skipped: <reason>", and the other specs of the task keep their code;
+//! when no spec of the task is left, its text has no "CODE YOU NEED" block.
+//! Tasks may share files: they are
 //! pieces of one module, and the board keeps them in order. The built plan
 //! goes through the checks the plan has today: it is serialized to JSON and
 //! [`Plan::parse`] runs on it, keeping its faults as the Err reason. A task
@@ -47,7 +52,11 @@ pub fn plan(request: &str, repo: &Path) -> Result<Option<Plan>, String> {
 /// all test files goes inside the piece with code of its place, because a
 /// change and its tests are one piece and each is red without the other;
 /// when there is no piece with code in its place, or the merge would make
-/// a piece need itself or a later one, it stays as it is.
+/// a piece need itself or a later one, it stays as it is. A READ spec that
+/// [`crate::kit::item`] cannot find is skipped with one line on stderr,
+/// "dsh-pair: TASK n: READ skipped: <reason>", and the other specs of the
+/// task keep their code; when no spec of the task is left, its text has no
+/// "CODE YOU NEED" block.
 pub fn cut(answer: &str, repo: &Path) -> Result<Option<Plan>, String> {
     let kept: Vec<String> = answer
         .lines()
@@ -451,23 +460,34 @@ fn build(
             .unwrap_or(lines.len());
         let text = lines[j..end].join("\n").trim().to_string();
         // The code the task needs: each READ spec goes through
-        // [`crate::kit::item`]; an Err of item is an Err of the plan, "TASK
-        // n: <reason>", so a task with missing code never starts. The block
-        // is the line "CODE YOU NEED", the line that tells the agent to read
-        // only those lines again before an edit, then the items, an empty
-        // line between them.
+        // [`crate::kit::item`]. In [`plan`], the request divided by a
+        // person, an Err of item is an Err of the plan, "TASK n: <reason>",
+        // so a task with missing code never starts. In [`cut`], the
+        // planner's answer, a spec that item cannot find is skipped with
+        // one line on stderr, "dsh-pair: TASK n: READ skipped: <reason>",
+        // and the other specs of the task keep their code; when no spec of
+        // the task is left, its text has no "CODE YOU NEED" block. The
+        // block is the line "CODE YOU NEED", the line that tells the agent
+        // to read only those lines again before an edit, then the items,
+        // an empty line between them.
         let mut code_block = String::new();
         if !reads.is_empty() {
-            code_block.push_str("CODE YOU NEED\n");
-            code_block.push_str(
-                "This is the code when the run started. Before an edit, read only those \
-                 lines again; do not read the whole file.",
-            );
+            let mut items = String::new();
+            let mut kept = 0;
             for spec in &reads {
-                let code = crate::kit::item(repo, spec)
-                    .map_err(|reason| format!("TASK {n}: {reason}"))?;
-                code_block.push_str("\n\n");
-                code_block.push_str(&code);
+                let code = match crate::kit::item(repo, spec) {
+                    Ok(code) => code,
+                    Err(reason) => {
+                        if single_ok {
+                            eprintln!("dsh-pair: TASK {n}: READ skipped: {reason}");
+                            continue;
+                        }
+                        return Err(format!("TASK {n}: {reason}"));
+                    }
+                };
+                kept += 1;
+                items.push_str("\n\n");
+                items.push_str(&code);
                 // After the code of the item, the card that says who uses
                 // it: the name is the part after "#", and the files of the
                 // repo outside the FILES of this task that use the name go
@@ -480,15 +500,23 @@ fn build(
                         .filter(|f| !files.iter().any(|x| x == f))
                         .collect();
                     if !others.is_empty() {
-                        code_block.push_str("\nAlso used in: ");
-                        code_block.push_str(&others.join(", "));
-                        code_block.push_str(
+                        items.push_str("\nAlso used in: ");
+                        items.push_str(&others.join(", "));
+                        items.push_str(
                             ". If your change breaks one of them on purpose, \
                              make the smallest edit there too, unless STATES \
                              says that the other agent has it.",
                         );
                     }
                 }
+            }
+            if kept > 0 {
+                code_block.push_str("CODE YOU NEED\n");
+                code_block.push_str(
+                    "This is the code when the run started. Before an edit, read only those \
+                     lines again; do not read the whole file.",
+                );
+                code_block.push_str(&items);
             }
         }
         // The request: the CONTRACT text first, then the text of the task,
@@ -821,11 +849,11 @@ Write a.\n\
         assert_eq!(p.tasks[1].request, "Write the tests.");
     }
 
-    /// "a READ with a name that does not exist gives an Err with \"TASK
-    /// 1\"": the item is not found in the repo, and the Err names the
-    /// task.
+    /// "a READ that cannot be found in cut is skipped, not an Err": the
+    /// bad spec of the task costs one line on stderr, and the good spec of
+    /// the same task keeps its code under "CODE YOU NEED".
     #[test]
-    fn cut_with_a_read_that_cannot_be_found_is_an_err_naming_the_task() {
+    fn cut_with_a_read_that_cannot_be_found_skips_it_and_keeps_the_other_spec() {
         let t = TempRepo::new("cut-bad-read");
         std::fs::write(
             t.path().join("sub/mod.rs"),
@@ -834,9 +862,37 @@ Write a.\n\
         .unwrap();
         let answer = "TASK 1: one\n\
  FILES: a.txt\n\
+ READ: sub/mod.rs#alpha, sub/mod.rs#gamma\n\
+ Write a.";
+        let p = cut(answer, t.path()).unwrap().expect("no plan");
+        assert!(
+            p.tasks[0].request.contains("CODE YOU NEED"),
+            "no CODE YOU NEED block: {}",
+            p.tasks[0].request
+        );
+        assert!(
+            p.tasks[0].request.contains("fn alpha()"),
+            "the good spec lost its code: {}",
+            p.tasks[0].request
+        );
+    }
+
+    /// "a READ with a name that does not exist gives an Err with \"TASK
+    /// 1\" in plan": the request divided by a person keeps the Err, and
+    /// the Err names the task.
+    #[test]
+    fn plan_with_a_read_that_cannot_be_found_is_an_err_naming_the_task() {
+        let t = TempRepo::new("plan-bad-read");
+        std::fs::write(
+            t.path().join("sub/mod.rs"),
+            "fn alpha() -> u32 {\n    1\n}\n",
+        )
+        .unwrap();
+        let request = "TASK 1: one\n\
+ FILES: a.txt\n\
  READ: sub/mod.rs#gamma\n\
  Write a.";
-        let err = cut(answer, t.path()).unwrap_err();
+        let err = plan(request, t.path()).unwrap_err();
         assert!(err.contains("TASK 1"), "the Err does not name the task: {err}");
     }
 }
