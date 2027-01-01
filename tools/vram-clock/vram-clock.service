@@ -1,0 +1,12 @@
+[Unit]
+Description=Offsets de reloj de VRAM y core en las dos RTX 5060 Ti
+After=nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/vram-clock-apply start
+ExecStop=/usr/local/sbin/vram-clock-apply stop
+
+[Install]
+WantedBy=multi-user.target

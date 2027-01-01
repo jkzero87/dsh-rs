@@ -1,0 +1,9 @@
+[Unit]
+Description=Aplica los offsets de reloj 2 minutos despues del arranque
+
+[Timer]
+OnBootSec=2min
+Unit=vram-clock.service
+
+[Install]
+WantedBy=timers.target

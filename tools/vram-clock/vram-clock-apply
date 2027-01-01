@@ -1,0 +1,111 @@
+#!/bin/sh
+# Aplica o revoca los offsets de reloj de la GPU leidos de /etc/vram-clock.conf
+# mediante tools/vram_clock.py. Subcomandos: start | stop | clear.
+#
+# bajo el servicio (vram-clock.service) cada salida de stderr llega al journal;
+# ejecutado a mano, queda visible en la terminal.
+#
+# variables de entorno que solo usan las pruebas; en produccion el servicio no
+# las define y todo sale por las rutas por defecto, que son de root:
+#   VRAM_CLOCK_TOOL        herramienta de relojes (defecto /usr/local/sbin/vram_clock.py)
+#   VRAM_CLOCK_CONF        archivo de conf (defecto /etc/vram-clock.conf)
+#   VRAM_CLOCK_STATE_DIR   directorio de marcadores (defecto /var/lib/vram-clock)
+
+set -u
+
+TOOL=${VRAM_CLOCK_TOOL:-/usr/local/sbin/vram_clock.py}
+CONF=${VRAM_CLOCK_CONF:-/etc/vram-clock.conf}
+STATE_DIR=${VRAM_CLOCK_STATE_DIR:-/var/lib/vram-clock}
+MARKER=$STATE_DIR/active
+CRASHED=$STATE_DIR/crashed
+
+log() { printf 'vram-clock-apply: %s\n' "$*" >&2; }
+
+conf_value() {
+    grep -m1 "^$1=" "$CONF" 2>/dev/null | cut -d= -f2
+}
+
+cmd_start() {
+    # marcador presente: la ultima sesion no termino limpio. No se aplica nada,
+    # se anota la razon en el journal, el marcador pasa a "crashed" y se sale 0.
+    if [ -e "$MARKER" ]; then
+        log "el marcador $MARKER existe: la ultima sesion no termino limpio; no se aplica nada, se renombra a crashed"
+        mv "$MARKER" "$CRASHED"
+        return 0
+    fi
+    # crashed presente: se sigue sin aplicar nada hasta un "clear".
+    if [ -e "$CRASHED" ]; then
+        log "el marcador $CRASHED existe: la ultima sesion termino mal; no se aplica nada, use 'vram-clock-apply clear' para reintentar"
+        return 0
+    fi
+    if [ ! -r "$CONF" ]; then
+        log "no se puede leer $CONF"
+        return 1
+    fi
+    MEM=$(conf_value MEM)
+    CORE=$(conf_value CORE)
+    case $MEM in
+        '' | *[!0-9]*)
+            log "MEM invalido en $CONF: '$MEM' (se espera un entero)"
+            return 1
+            ;;
+    esac
+    case $CORE in
+        '' | *[!0-9]*)
+            log "CORE invalido en $CONF: '$CORE' (se espera un entero)"
+            return 1
+            ;;
+    esac
+    mkdir -p "$STATE_DIR" || {
+        log "no se puede crear $STATE_DIR"
+        return 1
+    }
+    # el marcador va a disco y sincronizado antes de aplicar, para que un
+    # apagón despues de aplicar deje constancia de la sesion.
+    : > "$MARKER"
+    if ! sync "$MARKER" || ! sync "$STATE_DIR"; then
+        log "no se puede sincronizar $MARKER; no se aplica nada"
+        rm -f "$MARKER"
+        return 1
+    fi
+    if ! "$TOOL" set "$MEM"; then
+        log "'set $MEM' fallo; se revierte con reset y se quita el marcador"
+        "$TOOL" reset
+        rm -f "$MARKER"
+        return 1
+    fi
+    if ! "$TOOL" core "$CORE"; then
+        log "'core $CORE' fallo; se revierte con reset y se quita el marcador"
+        "$TOOL" reset
+        rm -f "$MARKER"
+        return 1
+    fi
+    log "aplicados MEM=$MEM CORE=$CORE"
+    return 0
+}
+
+cmd_stop() {
+    # parada limpia: offsets a cero y se quita el marcador. El marcador se quita
+    # aun si reset falla, para que el proximo arranque vuelva a intentar.
+    if "$TOOL" reset; then
+        log "offsets a cero"
+    else
+        log "reset fallo; se quita el marcador igualmente"
+    fi
+    rm -f "$MARKER"
+    return 0
+}
+
+cmd_clear() {
+    rm -f "$CRASHED"
+    log "marcador $CRASHED eliminado; el proximo start aplicara los offsets"
+    return 0
+}
+
+case ${1:-} in
+    start) cmd_start; rc=$? ;;
+    stop) cmd_stop; rc=$? ;;
+    clear) cmd_clear; rc=$? ;;
+    *) log "uso: vram-clock-apply start|stop|clear"; rc=2 ;;
+esac
+exit $rc
