@@ -935,6 +935,58 @@ fn the_card_offers_the_turn_grant_only_when_the_request_says_so() {
     );
 }
 
+/// An `approval/request` carrying a `warning` in params, the way the
+/// server sends it when the command changes the driver or the kernel.
+fn approval_request_warning(id: i64, warning: Value) -> AppMsg {
+    AppMsg::ApprovalRequest {
+        id,
+        params: json!({
+            "sessionId": "s1",
+            "toolName": "bash",
+            "callId": format!("call-{id}"),
+            "reason": "the command changes the kernel or the driver",
+            "target": "sudo make -C /lib/modules/build",
+            "mode": "danger-full-access",
+            "justification": "the install needs the new kernel",
+            "rule": "defer.kernel-change",
+            "cwd": "/home/jk/work",
+            "warning": warning,
+        }),
+    }
+}
+
+/// The red warning on the card: the request's `warning` lands on it
+/// escaped like the target; empty or absent reads None.
+#[test]
+fn the_card_warning_is_escaped_like_the_target_and_none_when_empty_or_absent() {
+    // Present: the warning text, escaped like the target — a bidi
+    // override shows up as \u{202e}, never as the mark itself.
+    let mut st = ChatState::new("");
+    st.apply(approval_request_warning(
+        7,
+        json!("This changes the kernel.\u{202e} The NVIDIA driver must be built again for it."),
+    ));
+    assert_eq!(
+        approval_of(&st, 0).warning.as_deref(),
+        Some("This changes the kernel.\\u{202e} The NVIDIA driver must be built again for it."),
+        "the warning is escaped like the target"
+    );
+
+    // Empty: None, the way an empty agent is None.
+    let mut st = ChatState::new("");
+    st.apply(approval_request_warning(7, json!("")));
+    assert_eq!(
+        approval_of(&st, 0).warning,
+        None,
+        "an empty warning is None"
+    );
+
+    // Absent: None — an old server sends no such field.
+    let mut st = ChatState::new("");
+    st.apply(approval_request(7));
+    assert_eq!(approval_of(&st, 0).warning, None, "an absent warning is None");
+}
+
 /// The turn grant's counter: one `approval/decided` with decidedBy
 /// `turn-grant` per covered call; the user's own decisions — the answer
 /// that created the grant, a rejection — do not count. `turn/end` drops

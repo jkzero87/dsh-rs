@@ -222,6 +222,9 @@ pub struct ApprovalInfo {
     pub tool: String,
     /// The exact command/path, escaped for display.
     pub target: String,
+    /// The red warning the request carried (`warning`), escaped like the
+    /// target; `None` when the request has none — empty or absent.
+    pub warning: Option<String>,
     /// What will be done, from the call's arguments: `edit` shows its old
     /// and new text, `write` its content (piece 10 step 3). Each text is
     /// escaped and capped at eight lines with a "… N more lines" tail.
@@ -1982,6 +1985,13 @@ impl ChatState {
                 request_id: id,
                 tool,
                 target: escape_display(&str_field("target")),
+                // The red warning (driver/kernel): escaped like the
+                // target; empty or absent reads as None.
+                warning: params
+                    .get("warning")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(escape_display),
                 details,
                 access: access_phrase(&mode),
                 justification: str_field("justification"),
