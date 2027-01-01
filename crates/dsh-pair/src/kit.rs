@@ -6,18 +6,20 @@ use std::path::Path;
 /// The definition keywords an item may start with.
 const KEYWORDS: [&str; 7] = ["fn", "struct", "enum", "trait", "const", "static", "type"];
 
-/// The words that may stand before the keyword. Checked in this order, so
-/// `pub(crate)` is taken as one word before `pub`.
-const MODIFIERS: [&str; 4] = ["pub(crate)", "pub", "async", "unsafe"];
+/// The words that may stand before the keyword. A `pub(...)` — `pub(crate)`,
+/// `pub(super)`, `pub(in some::path)` — is taken as one word before the bare
+/// `pub`, by `skip_modifiers`.
+const MODIFIERS: [&str; 3] = ["pub", "async", "unsafe"];
 
 /// Finds one item of a Rust file. The spec is "path#name", the path relative
 /// to `repo`: it finds the line that defines `name` as fn, struct, enum,
-/// trait, const, static or type, with any of pub, pub(crate), async, unsafe
-/// before it, the whole name. The item starts at the doc comments and
-/// attributes just above that line and ends on the definition line when that
-/// line ends with ";" or closes its own braces; otherwise at the first later
-/// line that is the same indentation plus "}" or "};". The result is a first
-/// line "path lines a-b", then the lines, each as "a: text".
+/// trait, const, static or type, with any of pub, pub(crate), pub(super),
+/// pub(in path), async or unsafe before it, the whole name. The item starts
+/// at the doc comments and attributes just above that line and ends on the
+/// definition line when that line ends with ";" or closes its own braces;
+/// otherwise at the first later line that is the same indentation plus "}" or
+/// "};". The result is a first line "path lines a-b", then the lines, each as
+/// "a: text".
 pub fn item(repo: &Path, spec: &str) -> Result<String, String> {
     let (path, name) = spec
         .rsplit_once('#')
@@ -58,20 +60,7 @@ fn defines(line: &str, name: &str) -> bool {
     if t.starts_with("//") {
         return false;
     }
-    let mut rest = t;
-    loop {
-        let mut stripped = false;
-        for m in MODIFIERS {
-            if let Some(r) = strip_word(rest, m) {
-                rest = r.trim_start();
-                stripped = true;
-                break;
-            }
-        }
-        if !stripped {
-            break;
-        }
-    }
+    let rest = skip_modifiers(t);
     for kw in KEYWORDS {
         if let Some(r) = strip_word(rest, kw) {
             let ident: String = r
@@ -96,6 +85,34 @@ fn strip_word<'a>(s: &'a str, w: &str) -> Option<&'a str> {
     whole.then_some(rest)
 }
 
+/// Removes the modifiers from the start of `s` and returns the rest. A
+/// `pub(...)` — `pub(crate)`, `pub(super)`, `pub(in path)` — is taken as one
+/// word; then the whole words of MODIFIERS, in their order.
+fn skip_modifiers(s: &str) -> &str {
+    let mut rest = s;
+    loop {
+        let mut stripped = false;
+        if let Some(r) = rest.strip_prefix("pub(") {
+            if let Some(close) = r.find(')') {
+                rest = r[close + 1..].trim_start();
+                stripped = true;
+            }
+        }
+        if !stripped {
+            for m in MODIFIERS {
+                if let Some(r) = strip_word(rest, m) {
+                    rest = r.trim_start();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            return rest;
+        }
+    }
+}
+
 /// The first line of the item: the definition line, or the doc comment and
 /// attribute lines just above it.
 fn start_line(lines: &[&str], i: usize) -> usize {
@@ -114,20 +131,7 @@ fn start_line(lines: &[&str], i: usize) -> usize {
 /// True when the line defines a const, static or type: an item without
 /// braces to close, whose end is a ";" and not "}".
 fn is_value_item(line: &str) -> bool {
-    let mut rest = line.trim_start();
-    loop {
-        let mut stripped = false;
-        for m in MODIFIERS {
-            if let Some(r) = strip_word(rest, m) {
-                rest = r.trim_start();
-                stripped = true;
-                break;
-            }
-        }
-        if !stripped {
-            break;
-        }
-    }
+    let rest = skip_modifiers(line.trim_start());
     ["const", "static", "type"]
         .iter()
         .any(|kw| strip_word(rest, kw).is_some())
@@ -244,20 +248,7 @@ fn items(lines: &[&str]) -> Vec<(String, usize)> {
 /// True when the line at `i` defines a fn with a `#[test]` or
 /// `#[...::test]` attribute among the lines just above it.
 fn is_test_fn(lines: &[&str], i: usize) -> bool {
-    let mut rest = lines[i].trim_start();
-    loop {
-        let mut stripped = false;
-        for m in MODIFIERS {
-            if let Some(r) = strip_word(rest, m) {
-                rest = r.trim_start();
-                stripped = true;
-                break;
-            }
-        }
-        if !stripped {
-            break;
-        }
-    }
+    let rest = skip_modifiers(lines[i].trim_start());
     if strip_word(rest, "fn").is_none() {
         return false;
     }
@@ -301,20 +292,7 @@ fn defined_name(line: &str) -> Option<String> {
     if t.starts_with("//") {
         return None;
     }
-    let mut rest = t;
-    loop {
-        let mut stripped = false;
-        for m in MODIFIERS {
-            if let Some(r) = strip_word(rest, m) {
-                rest = r.trim_start();
-                stripped = true;
-                break;
-            }
-        }
-        if !stripped {
-            break;
-        }
-    }
+    let rest = skip_modifiers(t);
     for kw in KEYWORDS {
         if let Some(r) = strip_word(rest, kw) {
             let ident: String = r
@@ -335,20 +313,7 @@ fn defined_name(line: &str) -> Option<String> {
 /// space; for any other item, its lines without comments and attributes,
 /// joined with newlines.
 fn shape(lines: &[&str], i: usize) -> String {
-    let mut rest = lines[i].trim_start();
-    loop {
-        let mut stripped = false;
-        for m in MODIFIERS {
-            if let Some(r) = strip_word(rest, m) {
-                rest = r.trim_start();
-                stripped = true;
-                break;
-            }
-        }
-        if !stripped {
-            break;
-        }
-    }
+    let rest = skip_modifiers(lines[i].trim_start());
     if strip_word(rest, "fn").is_some() {
         let mut parts: Vec<&str> = Vec::new();
         for j in i..lines.len() {
@@ -526,6 +491,32 @@ mod tests {
         // The whole name: "join" is not "join_elapsed".
         let err = item(&dir, "widget.rs#join").unwrap_err();
         assert!(err.contains("join"), "got: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn finds_items_with_pub_paths() {
+        // `pub(super)` and `pub(in path)` are modifiers like `pub(crate)`:
+        // the name after the keyword is found whichever of them stands there.
+        let dir = std::env::temp_dir().join("dsh_pair_kit_pubpath_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("layout.rs"),
+            "pub(super) fn start_rust_layout() {}\n\npub(in crate::a) struct Panel {}\n\npub(super) async fn run_loop() {}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            item(&dir, "layout.rs#start_rust_layout").unwrap(),
+            "layout.rs lines 1-1\n1: pub(super) fn start_rust_layout() {}"
+        );
+        assert_eq!(
+            item(&dir, "layout.rs#Panel").unwrap(),
+            "layout.rs lines 3-3\n3: pub(in crate::a) struct Panel {}"
+        );
+        assert_eq!(
+            item(&dir, "layout.rs#run_loop").unwrap(),
+            "layout.rs lines 5-5\n5: pub(super) async fn run_loop() {}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
