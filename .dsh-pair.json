@@ -2,29 +2,68 @@
   "checks": [
     {
       "run": "cargo test --offline -p dsh-pair",
-      "paths": ["crates/dsh-pair/", "crates/dsh-exec/", "Cargo.toml", "Cargo.lock"]
+      "paths": [
+        "crates/dsh-pair/",
+        "crates/dsh-exec/",
+        "Cargo.toml",
+        "Cargo.lock"
+      ]
     },
     {
       "run": "cd app && cargo test --offline",
-      "paths": ["app/", "crates/dsh-guard/"]
+      "paths": [
+        "app/",
+        "crates/dsh-guard/"
+      ]
     },
     {
       "run": "cargo test --offline -p engine-guard",
-      "paths": ["crates/engine-guard/"]
+      "paths": [
+        "crates/engine-guard/"
+      ]
+    },
+    {
+      "run": "cargo test --offline -p dsh-guard -p dsh-agent",
+      "paths": [
+        "crates/dsh-guard/",
+        "crates/dsh-agent/",
+        "crates/dsh-exec/",
+        "Cargo.toml",
+        "Cargo.lock"
+      ]
     }
   ],
   "after": [
     {
       "run": "cargo build --release --offline -p dsh-pair",
-      "paths": ["crates/dsh-pair/", "crates/dsh-exec/", "Cargo.toml", "Cargo.lock"]
+      "paths": [
+        "crates/dsh-pair/",
+        "crates/dsh-exec/",
+        "Cargo.toml",
+        "Cargo.lock"
+      ]
     },
     {
       "run": "cd app && cargo build --release --offline",
-      "paths": ["app/"]
+      "paths": [
+        "app/"
+      ]
     },
     {
       "run": "cargo build --release --offline -p engine-guard",
-      "paths": ["crates/engine-guard/"]
+      "paths": [
+        "crates/engine-guard/"
+      ]
+    },
+    {
+      "run": "cargo build --release --offline -p dsh-agent",
+      "paths": [
+        "crates/dsh-guard/",
+        "crates/dsh-agent/",
+        "crates/dsh-exec/",
+        "Cargo.toml",
+        "Cargo.lock"
+      ]
     }
   ],
   "limit_min": 30
