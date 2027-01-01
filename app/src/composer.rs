@@ -1142,7 +1142,23 @@ impl ChatView {
         // narrow for "+ Attach".
         let mut attach = Button::new("attach-files")
             .accessibility_label("Attach files")
-            .child(div().text_size(px(15.)).child(attach_label))
+            .child({
+                // The notice alignment task (Juan 2027-01-01): the "+ Attach"
+                // text's bounds go in the probe as `attach-text`, as the
+                // other controls do.
+                let probe_attach = probe.clone();
+                div()
+                    .id("attach-text")
+                    .text_size(px(15.))
+                    .on_prepaint(move |bounds, _, _| {
+                        probe_attach.borrow_mut().insert("attach-text".into(), bounds);
+                    })
+                    .child(attach_label)
+                    // Observed like the other controls: the layout tests
+                    // read the chip's text bounds on it. Transparent in
+                    // production.
+                    .test_support()
+            })
             .with_size(px(15. / 0.875))
             .h(theme::DOCK_CONTROL_H)
             .flex_shrink_0()
@@ -1397,7 +1413,7 @@ impl ChatView {
         }
         // The 2026-12-31 task: the notice lines over the text box — the
         // model change and the waiting build — the card's first child.
-        let notice_lines = self.notice_lines(&weak, _tokens, &self.text_probe);
+        let notice_lines = self.notice_lines(&weak, _tokens, &self.text_probe, &probe, false);
         let composer_card = div()
             .flex()
             .flex_col()

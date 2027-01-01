@@ -1847,8 +1847,9 @@ impl Render for ChatView {
         // The 2026-12-31 task: the notice lines over the text box — the
         // model change and the waiting build — one thin muted line each,
         // with an x to hide it. They stand above the composer rows in both
-        // hosts (the dock and the start card).
-        let notice_lines = self.notice_lines(&weak, &tokens, &self.text_probe);
+        // hosts (the dock and the start card); this copy is the dock's —
+        // the start card builds its own in `composer_card`.
+        let notice_lines = self.notice_lines(&weak, &tokens, &self.text_probe, &probe, true);
         let error_banner = self.active_chat().and_then(|chat| {
             let err = chat.state.error.as_ref()?;
             let mut banner_bg = tokens.colors.destructive;

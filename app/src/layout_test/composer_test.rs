@@ -3112,3 +3112,133 @@ async fn a_button_compact_leaves_the_text_box_as_it_was(cx: &mut TestAppContext)
     })
     .unwrap();
 }
+
+/// Notice alignment task (Juan 2027-01-01): the build notice line aligns
+/// with the composer's controls on the start card — its text starts at
+/// the same x as the "+ Attach" text, the `x` ends at the right edge of
+/// Send — and the text, the button and the `x` stay inside the card. In
+/// the 600x400 window the text wraps to a second line; the button and
+/// the `x` keep their size and everything stays inside the card.
+#[gpui_kit::test]
+async fn the_build_notice_line_aligns_with_the_composer_controls(
+    cx: &mut TestAppContext,
+) {
+    const NOTICE: &str = "A new version of Rustia is ready. Close and open it to use it.";
+    std::fs::create_dir_all(CWD).expect("create the test dir");
+
+    /// One window with the build notice standing, one frame drawn. The
+    /// row writes its bounds to the probe as the other controls do; the
+    /// test reads the elements' real bounds with `find`, as the other
+    /// tests do.
+    async fn open_with_build_notice(
+        cx: &mut TestAppContext,
+        width: f32,
+        height: f32,
+    ) -> (Probe, gpui_kit::AnyWindowHandle) {
+        let capture = probe();
+        let cap = capture.clone();
+        let (view, handle) = open_bare_view(cx, width, height, move |window, cx| {
+            cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+        })
+        .await;
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                crate::notices::set(&mut v.build_notice, NOTICE.to_string());
+                cx.notify();
+            })
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (capture, handle)
+    }
+
+    /// The alignment of one draw: everything inside the card, the text's
+    /// left edge at the "+ Attach" text's left edge, the `x`'s right edge
+    /// at Send's right edge, within 1 px. Returns the sizes to compare
+    /// across windows.
+    fn assert_alignment(
+        cx: &mut TestAppContext,
+        what: &str,
+        capture: &Probe,
+        handle: gpui_kit::AnyWindowHandle,
+    ) -> (Pixels, Pixels, Pixels, Pixels, Pixels) {
+        let card = capture
+            .borrow()
+            .get("composer")
+            .cloned()
+            .expect("composer bounds");
+        let mut sizes = None;
+        cx.update_window(handle, |_, window, cx| {
+            let text = window.find("notice-text-build-notice").bounds();
+            let x = window.find("notice-x-build-notice").bounds();
+            let button = window.find("close-rustia").bounds();
+            let attach = window.find("attach-text").bounds();
+            let send = window.find("send").bounds();
+
+            assert_bounds_inside(
+                &format!("the notice text in the start card ({what})"),
+                text,
+                card,
+            );
+            assert_bounds_inside(
+                &format!("the Close Rustia button in the start card ({what})"),
+                button,
+                card,
+            );
+            assert_bounds_inside(
+                &format!("the notice x in the start card ({what})"),
+                x,
+                card,
+            );
+            assert!(
+                (f32::from(text.origin.x) - f32::from(attach.origin.x)).abs() <= 1.,
+                "the notice text left edge {:?} is not at the \"+ Attach\" text left edge {:?} ({what})",
+                text.origin.x,
+                attach.origin.x
+            );
+            let x_right = f32::from(x.origin.x) + f32::from(x.size.width);
+            let send_right = f32::from(send.origin.x) + f32::from(send.size.width);
+            assert!(
+                (x_right - send_right).abs() <= 1.,
+                "the notice x right edge {x_right} is not at Send's right edge {send_right} ({what}): card {card:?}, x {x:?}, send {send:?}"
+            );
+            sizes = Some((
+                text.size.height,
+                button.size.width,
+                button.size.height,
+                x.size.width,
+                x.size.height,
+            ));
+        })
+        .unwrap();
+        sizes.expect("the draw never ran")
+    }
+
+    // The wide window: one line, aligned with the controls.
+    let (wide, wide_handle) = open_with_build_notice(cx, 1200., 800.).await;
+    let (wide_text_h, wide_btn_w, wide_btn_h, wide_x_w, wide_x_h) =
+        assert_alignment(cx, "1200x800", &wide, wide_handle);
+
+    // The 600x400 window: the text wraps to a second line; the button
+    // and the `x` keep their size.
+    let (narrow, narrow_handle) = open_with_build_notice(cx, 600., 400.).await;
+    let (narrow_text_h, narrow_btn_w, narrow_btn_h, narrow_x_w, narrow_x_h) =
+        assert_alignment(cx, "600x400", &narrow, narrow_handle);
+
+    assert!(
+        narrow_text_h > wide_text_h,
+        "the notice text did not wrap in the 600x400 window: wide {wide_text_h:?}, narrow {narrow_text_h:?}"
+    );
+    assert_eq!(
+        (narrow_btn_w, narrow_btn_h),
+        (wide_btn_w, wide_btn_h),
+        "the Close Rustia button changed size in the 600x400 window"
+    );
+    assert_eq!(
+        (narrow_x_w, narrow_x_h),
+        (wide_x_w, wide_x_h),
+        "the notice x changed size in the 600x400 window"
+    );
+}
