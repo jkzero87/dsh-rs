@@ -1169,6 +1169,48 @@ fn group_job(st: &Shared, g: &mut GroupRetry) -> Option<Job> {
     None
 }
 
+/// The agent of the line the group retry would take next, read off the walk
+/// of [`group_job`] without touching it: the line being walked when a count
+/// is held, else the first line of the walk that has entries and a valid
+/// start. None when the walk would take no line.
+fn group_takes(st: &Shared, g: &GroupRetry) -> Option<Agent> {
+    let mut i = g.line;
+    while i < g.lines.len() {
+        let (agent, ids) = &g.lines[i];
+        if ids.is_empty() {
+            i += 1;
+            continue;
+        }
+        if g.count == 0 && !(1..=ids.len()).any(|k| start_ok(&st.board, *agent, k)) {
+            i += 1;
+            continue;
+        }
+        return Some(*agent);
+    }
+    None
+}
+
+/// What the group retry does with the line it would take next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    /// The agent of the line is not busy: the join takes the line now.
+    Take,
+    /// The agent of the line is busy: no join of this line runs while the
+    /// step updates it, so the join thread waits for that agent.
+    Wait,
+}
+
+/// The decision of the group retry on the line it would take: Wait when the
+/// agent of the line is busy, Take when it is not. Pure: the busy flags come
+/// in, the state does not.
+fn retry_line(agent: Agent, busy: [bool; 2]) -> Retry {
+    if busy[agent.index()] {
+        Retry::Wait
+    } else {
+        Retry::Take
+    }
+}
+
 /// The join thread: joins the lines.
 fn join_thread<E>(
     hands: &Hands,
@@ -1205,18 +1247,34 @@ fn join_thread<E>(
                 if st.stop.is_some() {
                     return;
                 }
-                // A group retry runs its smaller joins at once, without
-                // waiting; normal grouping comes back when every task of the
-                // group is Joined or one took a failure.
-                if let Some(g) = group.as_mut()
-                    && let Some(job) = group_job(&st, g)
-                {
-                    for p in &job.parts {
-                        st.running += 1;
-                        st.joins_running[p.agent.index()] += 1;
+                // A group retry runs its smaller joins at once; normal
+                // grouping comes back when every task of the group is Joined
+                // or one took a failure. When the line it would take belongs
+                // to a busy agent, no join of this line runs while the step
+                // updates it: the thread waits for that agent to not be busy
+                // or the run to stop, the group is kept during the wait —
+                // busy is not "every task of the group is Joined" — and the
+                // job is built from the state after the wait. busy is lifted
+                // right after the update, so this wait is short.
+                if let Some(g) = group.as_mut() {
+                    if let Some(agent) = group_takes(&st, g)
+                        && retry_line(agent, st.busy) == Retry::Wait
+                    {
+                        st = cv
+                            .wait_while(st, |st| {
+                                st.stop.is_none() && st.busy[agent.index()]
+                            })
+                            .expect("a thread panicked while holding the lock");
+                        continue;
                     }
-                    cv.notify_all();
-                    break job;
+                    if let Some(job) = group_job(&st, g) {
+                        for p in &job.parts {
+                            st.running += 1;
+                            st.joins_running[p.agent.index()] += 1;
+                        }
+                        cv.notify_all();
+                        break job;
+                    }
                 }
                 if group.is_some() {
                     // Every task of the group is Joined.
@@ -1480,5 +1538,29 @@ fn join_thread<E>(
             joined,
         });
         cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The decision of the group retry on its line: a busy line waits, a
+    /// free line takes, whatever the other agent does.
+    #[test]
+    fn retry_line_waits_for_busy_and_takes_free() {
+        // The retry's line belongs to a busy agent: wait.
+        assert_eq!(retry_line(Agent::A, [true, false]), Retry::Wait);
+        assert_eq!(retry_line(Agent::B, [false, true]), Retry::Wait);
+        // Both agents busy: the retry's line still waits.
+        assert_eq!(retry_line(Agent::A, [true, true]), Retry::Wait);
+        assert_eq!(retry_line(Agent::B, [true, true]), Retry::Wait);
+        // The retry's line belongs to a free agent while the other agent is
+        // busy: take — only the line of the busy agent waits.
+        assert_eq!(retry_line(Agent::A, [false, true]), Retry::Take);
+        assert_eq!(retry_line(Agent::B, [true, false]), Retry::Take);
+        // No agent busy: take.
+        assert_eq!(retry_line(Agent::A, [false, false]), Retry::Take);
+        assert_eq!(retry_line(Agent::B, [false, false]), Retry::Take);
     }
 }
