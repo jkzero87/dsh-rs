@@ -969,15 +969,16 @@ async fn the_two_agent_switch_rides_the_prompt(cx: &mut TestAppContext) {
 /// it hold this lock for their whole body, so one test's fake folder is
 /// never overwritten by another's. A spin lock with a dropping guard —
 /// the tests hold it across await points, which a `Mutex` guard may not
-/// cross.
+/// cross. The close-card tests (Juan 2026-12-31) share it: they point the
+/// home override at their own fake folder too.
 static AGENTS_HOME_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The agents-change test lock's guard: it releases the lock on drop,
 /// even when the test panics.
-struct AgentsHomeLock;
+pub(crate) struct AgentsHomeLock;
 
 impl AgentsHomeLock {
-    fn acquire() -> Self {
+    pub(crate) fn acquire() -> Self {
         use std::sync::atomic::Ordering as O;
         while AGENTS_HOME_LOCK
             .compare_exchange(false, true, O::Acquire, O::Relaxed)

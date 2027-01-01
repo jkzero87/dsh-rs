@@ -5,9 +5,11 @@ pub(crate) use groups::{SIDEBAR_LIST_OVERDRAW, SidebarGroup, SidebarItem, sideba
 use groups::{RowHeightKey, RowKind, group_header, hits_header};
 
 mod rows;
-pub(crate) use rows::{RowTooltip, folder_display, row_tooltip_card};
+// The close card (Juan 2026-12-31) reads a task's title from its row's
+// label, so the prefix split stands outside the test gate too.
+pub(crate) use rows::{RowTooltip, folder_display, row_tooltip_card, split_label_prefix};
 #[cfg(test)]
-pub(crate) use rows::{clamp_title, end_mark, home_tilde, row_tooltip_lines, split_label_prefix};
+pub(crate) use rows::{clamp_title, end_mark, home_tilde, row_tooltip_lines};
 use rows::{
     SIDEBAR_TITLE_COLUMN_OFFSET, RunningLive, quick_row_children, row_muted,
     running_row_children, task_row_children,

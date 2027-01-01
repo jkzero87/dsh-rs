@@ -98,6 +98,9 @@ mod yinyang;
 // from there the model starts and stops.
 mod model_control;
 mod model_run;
+// Close-card task (Juan 2026-12-31): the one close function and the
+// confirmation card over the window.
+mod close;
 // Settings task part 1 (Juan 2026-12-24): the new-session defaults, the look
 // preferences, and the settings panel over the chat column.
 mod settings;
@@ -863,6 +866,14 @@ struct ChatView {
     /// [`ChatView::stop_model`] are the only writers, and the title status
     /// loop clears an out-of-date failure (Juan 2026-12-25).
     model_action: Option<ModelAction>,
+    /// Close-card task (Juan 2026-12-31): the confirmation card over the
+    /// window when a close was asked while something runs or the model is
+    /// loaded. [`ChatView::request_close`] opens it, the card's buttons
+    /// and Escape close it; `None` when no card stands.
+    close_card: Option<close::CloseCard>,
+    /// Close-card task: the "Cancel" button's focus handle — the card
+    /// focuses it when it opens, so Enter never closes by accident.
+    close_cancel_focus: FocusHandle,
     /// The two-agent switch's number (Juan 2026-12-29): the window's — the
     /// cards are shared, so every session, new or loaded, uses it. It
     /// follows what is mounted (2 when :8095 answers too, else 1) and the
@@ -945,6 +956,17 @@ impl ChatView {
             KeyBinding::new("ctrl-n", NewSession, Some(CHAT_CONTEXT)),
             KeyBinding::new("ctrl-b", ToggleSidebar, Some(CHAT_CONTEXT)),
         ]);
+        // Close-card task (Juan 2026-12-31): the platform's close paths —
+        // Alt+F4, the desktop's close — are interrupted here: every way of
+        // closing goes through `request_close`, which closes at once or
+        // raises the card and answers false, keeping the window open.
+        let weak_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak_close
+                .upgrade()
+                .map(|view| view.update(cx, |view, cx| view.request_close(window, cx)))
+                .unwrap_or(true)
+        });
         // Sidebar task step 3: the saved layout (reading column and sidebar
         // widths) loads here; a missing or corrupt file leaves the defaults.
         let layout = layout::load();
@@ -1096,6 +1118,9 @@ impl ChatView {
             yinyang_last: None,
             // Model control task: idle until the user starts or stops.
             model_action: None,
+            // Close-card task: no card stands at the window's opening.
+            close_card: None,
+            close_cancel_focus: cx.focus_handle(),
             // The two-agent switch: the window opens on 1 until the first
             // title status read says what is mounted.
             agents: 1,
@@ -2555,6 +2580,10 @@ impl Render for ChatView {
         // up — and the veil below stays over the whole window.
         let wallpaper = self.theme_dir.join("wallpaper.jpg");
         let sidebar_shown = self.sidebar;
+        // Close-card task (Juan 2026-12-31): the confirmation card over
+        // the window — the last layer, so it stands over everything, and
+        // its veil takes every click.
+        let close_card = self.close_card_overlay(&weak, &probe, &self.text_probe);
         div()
             .key_context(CHAT_CONTEXT)
             .track_focus(&self.root_focus)
@@ -2633,6 +2662,7 @@ impl Render for ChatView {
             )
             .child(title_bar)
             .child(body)
+            .when_some(close_card, |this, card| this.child(card))
     }
 }
 

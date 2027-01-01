@@ -864,6 +864,14 @@ impl ChatView {
     }
 
     pub(crate) fn on_stop(&mut self, _action: &Stop, window: &mut Window, cx: &mut Context<Self>) {
+        // Close-card task (Juan 2026-12-31): Escape with the close card
+        // open cancels it — the window stays — and does not stop a running
+        // turn.
+        if self.close_card.is_some() {
+            self.close_card = None;
+            cx.notify();
+            return;
+        }
         // File panel part 1 (Juan 2026-12-24): Escape with the file panel
         // open closes it and does NOT stop a running turn.
         if self.file_panel.is_some() {
@@ -881,6 +889,13 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Close-card task (Juan 2026-12-31): Escape is Cancel on the close
+        // card — the card goes away, the window stays, no turn stops.
+        if self.close_card.is_some() {
+            self.close_card = None;
+            cx.notify();
+            return;
+        }
         // Rustia settings part 1 (Juan 2026-12-24): Escape with the settings
         // panel open closes it and does NOT stop a running turn.
         if self.settings_open {

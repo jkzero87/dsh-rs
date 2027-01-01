@@ -1164,6 +1164,21 @@ impl ChatView {
                     // hairline is `--nn-line` via the theme token.
                     .bg(theme::nn_title_cell())
                     .pl(px(0.))
+                    // Close-card task (Juan 2026-12-31): the close button
+                    // does not remove the window by itself — it asks
+                    // `request_close`, the one function every close path
+                    // goes through, which closes at once or raises the
+                    // confirmation card.
+                    .on_close_window({
+                        let weak = weak.clone();
+                        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.request_close(window, cx);
+                                });
+                            }
+                        }
+                    })
                     .child(left_group)
                     .child(project_cell)
                     .child(task_cell)

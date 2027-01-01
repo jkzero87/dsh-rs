@@ -128,6 +128,8 @@ mod composer_test;
 
 mod review_test;
 
+mod close_test;
+
 /// A temp folder that removes itself when the test ends, even on failure.
 struct TempFolder(std::path::PathBuf);
 
