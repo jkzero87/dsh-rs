@@ -21,6 +21,11 @@ stderr and exits 1. `--agent-bin FILE` is the agent program: every step runs
 it as `FILE exec --cwd <dir> --effort high --base-url <url> --max-steps 1000
 <task>`, under `setpriv --pdeathsig KILL`, so the agent dies with dsh-pair.
 
+The prompt of a piece is the task's request plus RULES OF THE HOUSE, the
+rules that bound every piece of work; `worker::write_prompt`
+(crates/dsh-pair/src/worker.rs) builds it, and the fix prompt adds the
+review report to it.
+
 ## plan
 
 An agent reads the repo and answers with the plan in JSON; the program

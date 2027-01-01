@@ -15,12 +15,13 @@ fn plan() -> Plan {
     .unwrap()
 }
 
-/// The write prompt holds the brief and the three rules of the house.
+/// The write prompt holds the brief and the four rules of the house.
 #[test]
 fn write_prompt_has_the_brief_and_the_house_rules() {
     let brief = plan().brief(0);
     let prompt = write_prompt(&brief);
     assert!(prompt.contains(&brief));
+    assert!(prompt.contains("Your piece says everything that was decided. A name it gives that does not exist yet is yours to create. Read the code you change and the code it uses; do not search past sessions, PLAN.md, RESULTS.md, the git history or other copies of the repo for more."));
     assert!(prompt.contains("Run only the test files of what you changed, with cargo test -p CRATE --test NAME or a test name as filter; never the whole crate and never the whole workspace, because the program runs the checks when it joins your piece."));
     assert!(prompt.contains("Commit your work."));
     assert!(prompt.contains("Do not push."));
