@@ -48,6 +48,13 @@
 //! the order inside one join does not matter, because the checks run once at
 //! the end ([`Board::next_joins`]). When no single line has a start, two
 //! parts, one per line, that prove each other can join together.
+//!
+//! A join that could start now waits while both agents have work; it runs
+//! as soon as one agent is idle — in no step and [`Board::next`] gives it
+//! Wait — or a Ready task of another module is tied to a ToJoin task, so
+//! another piece needs it ([`Board::join_waits`]). The pair loop's join
+//! thread takes the longest start of both lines as two parts when both lines
+//! have a start, and leaves out a line whose agent is busy.
 
 pub mod args;
 pub mod defaults;
@@ -499,6 +506,30 @@ impl Board {
                 }])
             }
         }
+    }
+
+    /// True when a join that could start now must wait: both agents have work
+    /// — each is in a step or [`Board::next`] gives it an order — and no
+    /// Ready task is tied to a ToJoin task of a different module, so no
+    /// other piece needs it. The join runs as soon as one agent is idle — in
+    /// no step and [`Board::next`] gives it Wait — or a Ready task of another
+    /// module is tied to a ToJoin task. It never waits when no agent is in a
+    /// step and no agent can start one.
+    pub fn join_waits(&self) -> bool {
+        let idle = [Agent::A, Agent::B]
+            .into_iter()
+            .any(|agent| !self.busy(agent) && self.next(agent) == Order::Wait);
+        if idle {
+            return false;
+        }
+        // A Ready task tied to a ToJoin task of a different module: another
+        // piece needs it, so the join of that task runs now.
+        !(0..self.tasks.len()).any(|t| {
+            self.states[t] == State::Ready
+                && self.tied(t).iter().any(|u| {
+                    self.states[*u] == State::ToJoin && self.modules[*u] != self.modules[t]
+                })
+        })
     }
 
     /// Keeps its signature: the single part of [`Board::next_joins`], or None

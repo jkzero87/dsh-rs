@@ -14,15 +14,21 @@
 //! again, and the checks decide. The second time for the same task, the run
 //! stops. When update gives on_top false, the run stops: it needs a person.
 //!
-//! The join thread takes [`Board::next_join`] and turns its entries into
-//! commits (count, open, tip). Done joins the tasks and takes their entries
-//! off the line; Conflict or Red fail the join and the files or the tail
-//! become the report for the fix of the last task of that join; Blocked
-//! stops the run. A join of one part that ends Red, when its agent writes
-//! another piece now or its line has more entries than the join took, holds
-//! its count instead of failing: the join thread waits while the agent
-//! writes and its next join carries no more entries, and the longer join or
-//! the same join then runs.
+//! The join thread takes [`Board::next_joins`] and turns its entries into
+//! commits (count, open, tip). A join that could start now waits while both
+//! agents have work ([`Board::join_waits`]); when both lines have a start,
+//! the join takes the longest start of both as two parts and a line whose
+//! agent is busy is left out, and the other line joins alone. Done joins the
+//! tasks and takes their entries off the line; Conflict or Red fail the join
+//! and the files or the tail become the report for the fix of the last task
+//! of that join — unless the join is a group with more than one line entry
+//! and a shorter start of a single line exists, when the tasks of the group
+//! are tried in smaller joins, one line at a time, from the shortest valid
+//! start; Blocked stops the run. A join of one part that ends Red, when its
+//! agent writes another piece now or its line has more entries than the join
+//! took, holds its count instead of failing: the join thread waits while the
+//! agent writes and its next join carries no more entries, and the longer
+//! join or the same join then runs.
 //!
 //! A write or a fix updates the line and a join replays it, so the two never
 //! run on the same line at once: an agent marks itself busy when it takes a
@@ -1001,6 +1007,131 @@ fn with_proves_note(board: &Board, target: usize, body: String) -> String {
     }
 }
 
+/// One line of a group retry: the agent, the ids of the entries of the
+/// failed join still to try, in line order, and the walk of the smaller
+/// joins.
+struct GroupRetry {
+    /// The lines of the group, in the order of the parts of the failed join.
+    lines: Vec<(Agent, Vec<usize>)>,
+    /// The index of the line being walked.
+    line: usize,
+    /// The count of the start being tried, or 0 when the next start is not
+    /// chosen yet.
+    count: usize,
+    /// The count of the shortest start that ended Red and its tail, while
+    /// the walk tries the next longer start of the same line.
+    red: Option<(usize, String)>,
+}
+
+impl GroupRetry {
+    /// The group retry of a failed join: the tasks of the group, one line at
+    /// a time, in the order of the parts.
+    fn new(st: &Shared, joins: &[Join]) -> GroupRetry {
+        GroupRetry {
+            lines: joins
+                .iter()
+                .map(|j| {
+                    (
+                        j.agent,
+                        st.entries[j.agent.index()][..j.count]
+                            .iter()
+                            .map(|(id, _)| *id)
+                            .collect(),
+                    )
+                })
+                .collect(),
+            line: 0,
+            count: 0,
+            red: None,
+        }
+    }
+}
+
+/// True when the first `count` entries of the agent's line are a valid start:
+/// all ToJoin, no id of the start again after it in the line, and every
+/// proving task has what it proves Joined or in the start.
+fn start_ok(board: &Board, agent: Agent, count: usize) -> bool {
+    let line = board.line(agent);
+    count <= line.len()
+        && line[..count].iter().all(|id| board.state(*id) == State::ToJoin)
+        && !line[count..].iter().any(|id| line[..count].contains(id))
+        && line[..count].iter().all(|id| match board.task(*id).proves {
+            None => true,
+            Some(n) => board.state(n) == State::Joined || line[..count].contains(&n),
+        })
+}
+
+/// The longest start of the agent's line: the longest prefix that is a valid
+/// start ([`start_ok`]), or 0 when the line has no start.
+fn longest_start_of(board: &Board, agent: Agent) -> usize {
+    (1..=board.line(agent).len())
+        .filter(|&k| start_ok(board, agent, k))
+        .max()
+        .unwrap_or(0)
+}
+
+/// True when the join is a group: more than one line entry in it.
+fn is_group(joins: &[Join]) -> bool {
+    joins.iter().map(|j| j.count).sum::<usize>() > 1
+}
+
+/// True when a shorter start of a single line exists in the group: a part of
+/// the join with more than one entry has a valid shorter start.
+fn shorter_start(st: &Shared, joins: &[Join]) -> bool {
+    joins
+        .iter()
+        .any(|j| (1..j.count).any(|k| start_ok(&st.board, j.agent, k)))
+}
+
+/// The next smaller join of the group retry: the shortest valid start of the
+/// rest of the line being walked, or the next longer start of that line
+/// after a Red. None when every task of the group is Joined, and the normal
+/// grouping comes back.
+fn group_job(st: &Shared, g: &mut GroupRetry) -> Option<Job> {
+    while g.line < g.lines.len() {
+        let agent = g.lines[g.line].0;
+        let len = g.lines[g.line].1.len();
+        if len == 0 {
+            g.line += 1;
+            g.count = 0;
+            g.red = None;
+            continue;
+        }
+        if g.count == 0 {
+            // The shortest valid start of the rest of the line.
+            match (1..=len).find(|&k| start_ok(&st.board, agent, k)) {
+                Some(k) => g.count = k,
+                // No valid start at all: the line is left to the normal
+                // grouping.
+                None => {
+                    g.line += 1;
+                    g.red = None;
+                    continue;
+                }
+            }
+        }
+        let count = g.count;
+        let entries = &st.entries[agent.index()];
+        let (head, _) = entries[0];
+        let title = st.board.task(head).title.clone();
+        let part = PartJob {
+            agent,
+            count,
+            commits: entries[..count].iter().map(|(_, c)| *c).sum(),
+            open: st.open_commits(agent),
+            tip: st.tips[agent.index()]
+                .clone()
+                .expect("a line with a join has a tip"),
+            head,
+            title,
+        };
+        return Some(Job {
+            parts: vec![part],
+        });
+    }
+    None
+}
+
 /// The join thread: joins the lines.
 fn join_thread<E>(
     hands: &Hands,
@@ -1022,48 +1153,128 @@ fn join_thread<E>(
             st.check_fails[index] += 1;
         }
     };
+    // The group retry of a failed join: set when the join is a group — more
+    // than one line entry in it — and a shorter start of a single line
+    // exists, when no task takes the failure yet and the tasks of the group
+    // are tried in smaller joins, one line at a time, from the shortest
+    // valid start. The held count is not used inside them.
+    let mut group: Option<GroupRetry> = None;
     loop {
         // Under the lock: check the stop, take the join and turn its line
         // entries into commits. The lock is released before the git runs.
         let job = {
             let mut st = lock.lock().unwrap();
             loop {
-                if st.stop.is_some() || st.over() {
+                if st.stop.is_some() {
+                    return;
+                }
+                // A group retry runs its smaller joins at once, without
+                // waiting; normal grouping comes back when every task of the
+                // group is Joined or one took a failure.
+                if let Some(g) = group.as_mut()
+                    && let Some(job) = group_job(&st, g)
+                {
+                    for p in &job.parts {
+                        st.running += 1;
+                        st.joins_running[p.agent.index()] += 1;
+                    }
+                    cv.notify_all();
+                    break job;
+                }
+                if group.is_some() {
+                    // Every task of the group is Joined.
+                    group = None;
+                }
+                if st.over() {
                     return;
                 }
                 match st.board.next_joins() {
-                    // Wait while the agent of any part is busy on its line.
-                    Some(parts) if parts.iter().any(|j| st.busy[j.agent.index()]) => {
+                    // A join that could start now waits while both agents
+                    // have work; it runs as soon as one agent is idle or
+                    // another piece needs it.
+                    Some(_) if st.board.join_waits() => {
                         st = cv
                             .wait_while(st, |st| {
                                 st.stop.is_none()
-                                    && st
-                                        .board
-                                        .next_joins()
-                                        .map(|ps| ps.iter().any(|j| st.busy[j.agent.index()]))
-                                        .unwrap_or(false)
+                                    && st.board.next_joins().is_some()
+                                    && st.board.join_waits()
                             })
                             .expect("a thread panicked while holding the lock");
                     }
-                    // A join of one part whose count was held while its
-                    // agent wrote: the join waits while the agent writes
-                    // and its next join carries no more entries than the
-                    // held count. When the line grows the longer join
-                    // runs; when the writing ends and the line did not
-                    // grow, the same join runs once more.
-                    Some(parts) if parts.len() == 1 && held_wait(parts[0].agent, &st) => {
+                    // A line whose agent is busy is left out, and the other
+                    // line joins alone: wait while every part's agent is
+                    // busy on its line.
+                    Some(parts) if parts.iter().all(|j| st.busy[j.agent.index()]) => {
                         st = cv
                             .wait_while(st, |st| {
                                 st.stop.is_none()
+                                    && !st.over()
                                     && st
                                         .board
                                         .next_joins()
-                                        .map(|ps| ps.len() == 1 && held_wait(ps[0].agent, st))
+                                        .map(|ps| {
+                                            ps.iter().all(|j| st.busy[j.agent.index()])
+                                        })
                                         .unwrap_or(false)
                             })
                             .expect("a thread panicked while holding the lock");
                     }
                     Some(parts) => {
+                        // A line whose agent is busy is left out, and the
+                        // other line joins alone.
+                        let parts: Vec<Join> = parts
+                            .into_iter()
+                            .filter(|j| !st.busy[j.agent.index()])
+                            .collect();
+                        // When both lines have a start, the join takes the
+                        // longest start of both as two parts, the part whose
+                        // first id is lower first.
+                        let parts = if parts.len() == 1 {
+                            let other = parts[0].agent.other();
+                            if st.busy[other.index()] {
+                                parts
+                            } else {
+                                let ko = longest_start_of(&st.board, other);
+                                if ko == 0 {
+                                    parts
+                                } else {
+                                    let o = Join {
+                                        agent: other,
+                                        count: ko,
+                                    };
+                                    let mut both = vec![parts[0], o];
+                                    if st.board.line(both[0].agent)[0]
+                                        > st.board.line(both[1].agent)[0]
+                                    {
+                                        both.swap(0, 1);
+                                    }
+                                    both
+                                }
+                            }
+                        } else {
+                            parts
+                        };
+                        // A join of one part whose count was held while its
+                        // agent wrote: the join waits while the agent writes
+                        // and its next join carries no more entries than the
+                        // held count. When the line grows the longer join
+                        // runs; when the writing ends and the line did not
+                        // grow, the same join runs once more.
+                        if parts.len() == 1 && held_wait(parts[0].agent, &st) {
+                            st = cv
+                                .wait_while(st, |st| {
+                                    st.stop.is_none()
+                                        && st
+                                            .board
+                                            .next_joins()
+                                            .map(|ps| {
+                                                ps.len() == 1 && held_wait(ps[0].agent, st)
+                                            })
+                                            .unwrap_or(false)
+                                })
+                                .expect("a thread panicked while holding the lock");
+                            continue;
+                        }
                         // Mark a join as running on the line of every part.
                         for j in &parts {
                             st.running += 1;
@@ -1144,6 +1355,8 @@ fn join_thread<E>(
                     count: p.count,
                 })
                 .collect();
+            // The group retry, taken out to walk it or to end it.
+            let mut g = group.take();
             match result {
                 Ok(Joined::Done) => {
                     // Read the tasks of the join before their entries leave
@@ -1167,40 +1380,101 @@ fn join_thread<E>(
                         st.held[p.agent.index()] = 0;
                     }
                     st.joins += 1;
+                    // In a group retry: the start joined; go on with the
+                    // rest of its line, from the shortest valid start.
+                    if let Some(mut g) = g {
+                        g.lines[g.line].1.drain(..job.parts[0].count);
+                        g.count = 0;
+                        g.red = None;
+                        group = Some(g);
+                    }
                 }
-                Ok(Joined::Conflict(files)) => {
-                    // Only one task takes the failure, and the files become
-                    // its report.
-                    let target = st
-                        .board
-                        .join_failed_parts(&joins)
-                        .expect("a ToJoin start fails the join");
-                    st.reports[target] = Some(with_proves_note(&st.board, target, files.join(", ")));
-                }
-                Ok(Joined::Red { tail, .. }) => {
-                    // The held count, for a join of one part that ends in
-                    // Red only: when the agent is writing another piece now,
-                    // or its line already has more entries than the join
-                    // took, and this same count was not held before, no fix
-                    // runs — the count is held for that agent and the join
-                    // thread waits for the line to grow or the writing to
-                    // end. The same join then runs once more, and a failure
-                    // of it goes to a fix as today.
-                    let p = &job.parts[0];
-                    let idx = p.agent.index();
-                    let hold = job.parts.len() == 1
-                        && (st.writing[idx] || st.entries[idx].len() > p.count)
-                        && st.held[idx] != p.count;
-                    if hold {
-                        st.held[idx] = p.count;
-                    } else {
-                        // Only one task takes the failure, and the tail
-                        // becomes its report.
+                Ok(Joined::Conflict(files)) => match g.as_mut() {
+                    // A smaller join of the group ends Conflict: the last
+                    // task of that start takes the failure, as today, and
+                    // the group ends.
+                    Some(_) => {
                         let target = st
                             .board
                             .join_failed_parts(&joins)
                             .expect("a ToJoin start fails the join");
-                        st.reports[target] = Some(with_proves_note(&st.board, target, tail));
+                        st.reports[target] =
+                            Some(with_proves_note(&st.board, target, files.join(", ")));
+                    }
+                    // No task takes the failure yet, if a shorter start of
+                    // a single line exists: the tasks of the group are tried
+                    // in smaller joins.
+                    None if is_group(&joins) && shorter_start(&st, &joins) => {
+                        group = Some(GroupRetry::new(&st, &joins));
+                    }
+                    // When no shorter start exists, the failure goes to a
+                    // task as today.
+                    None => {
+                        let target = st
+                            .board
+                            .join_failed_parts(&joins)
+                            .expect("a ToJoin start fails the join");
+                        st.reports[target] =
+                            Some(with_proves_note(&st.board, target, files.join(", ")));
+                    }
+                },
+                Ok(Joined::Red { tail, .. }) => {
+                    if let Some(mut g) = g {
+                        // Inside a group retry the held count is not used:
+                        // the walk tries the next longer start of the same
+                        // line.
+                        if g.red.is_none() {
+                            g.red = Some((job.parts[0].count, tail));
+                        }
+                        g.count += 1;
+                        if g.count > g.lines[g.line].1.len() {
+                            // No longer start of the line passes: the last
+                            // task of the shortest start that was Red takes
+                            // the failure, with the report of that Red, and
+                            // the group ends.
+                            let (kr, rtail) = g.red.take().expect("a Red is held");
+                            let target = st
+                                .board
+                                .join_failed_parts(&[Join {
+                                    agent: job.parts[0].agent,
+                                    count: kr,
+                                }])
+                                .expect("a ToJoin start fails the join");
+                            st.reports[target] =
+                                Some(with_proves_note(&st.board, target, rtail));
+                        } else {
+                            group = Some(g);
+                        }
+                    } else {
+                        // The held count, for a join of one part that ends
+                        // in Red only: when the agent is writing another
+                        // piece now, or its line already has more entries
+                        // than the join took, and this same count was not
+                        // held before, no fix runs — the count is held for
+                        // that agent and the join thread waits for the line
+                        // to grow or the writing to end. The same join then
+                        // runs once more, and a failure of it goes to a fix
+                        // as today. A group ends and no task takes the
+                        // failure yet, if a shorter start of a single line
+                        // exists: its tasks are tried in smaller joins.
+                        let p = &job.parts[0];
+                        let idx = p.agent.index();
+                        let hold = job.parts.len() == 1
+                            && (st.writing[idx] || st.entries[idx].len() > p.count)
+                            && st.held[idx] != p.count;
+                        if hold {
+                            st.held[idx] = p.count;
+                        } else if is_group(&joins) && shorter_start(&st, &joins) {
+                            group = Some(GroupRetry::new(&st, &joins));
+                        } else {
+                            // Only one task takes the failure, and the tail
+                            // becomes its report.
+                            let target = st
+                                .board
+                                .join_failed_parts(&joins)
+                                .expect("a ToJoin start fails the join");
+                            st.reports[target] = Some(with_proves_note(&st.board, target, tail));
+                        }
                     }
                 }
                 Ok(Joined::Blocked(why)) => {

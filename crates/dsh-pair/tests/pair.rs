@@ -1369,3 +1369,633 @@ fn a_piece_stuck_on_its_second_join_failure_does_not_stop_an_independent_piece()
         .unwrap_or_else(|| panic!("no tasks line in: {text}"));
     assert_eq!(lines[at + 1], "set aside: one: one.txt", "text was:\n{text}");
 }
+
+// The joins in a group: the pieces of both agents join in one run of the
+// checks, a finished piece waits while both agents work and joins when one
+// is idle, a piece another module needs joins at once, and a group that
+// fails is tried in smaller joins before any task takes the failure.
+
+/// A check that appends one line to `counter` wherever it runs and passes:
+/// the counter tells how many times the check ran.
+fn counting_check(counter: &Path, paths: Vec<String>) -> Check {
+    Check {
+        dir: ".".into(),
+        args: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("echo run >> {}; exit 0", counter.display()),
+        ],
+        paths,
+    }
+}
+
+/// A gate that opens at the `count`-th event of one kind for one task,
+/// started or ended: the tests wait for events, never for time.
+struct EventGate {
+    /// The count of the events seen, and whether the gate is open.
+    mu: Mutex<(usize, bool)>,
+    cv: Condvar,
+    what: What,
+    id: usize,
+    count: usize,
+    /// True: the gate counts started events; false: ended events.
+    started: bool,
+}
+
+impl EventGate {
+    fn new(what: What, id: usize, count: usize, started: bool) -> EventGate {
+        EventGate {
+            mu: Mutex::new((0, false)),
+            cv: Condvar::new(),
+            what,
+            id,
+            count,
+            started,
+        }
+    }
+    /// The sink: notes one event and opens the gate at the count.
+    fn sink(&self) -> impl Fn(&Event) + Sync + '_ {
+        move |e: &Event| {
+            if e.what == self.what && e.id == self.id && e.started == self.started {
+                let mut g = self.mu.lock().unwrap();
+                g.0 += 1;
+                if g.0 >= self.count && !g.1 {
+                    g.1 = true;
+                    self.cv.notify_all();
+                }
+            }
+        }
+    }
+    /// Waits until the gate is open; false when the limit came first.
+    fn wait(&self, limit: Duration) -> bool {
+        let mut g = self.mu.lock().unwrap();
+        let deadline = Instant::now() + limit;
+        while !g.1 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (g2, res) = self.cv.wait_timeout(g, deadline - now).unwrap();
+            g = g2;
+            if res.timed_out() && !g.1 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The worker of the one-join test: plain writes and clean reviews. B
+/// writes the decoy task 2 after task 0, so B is busy while A reviews task 0
+/// and writes task 1; the join runs when A's write of task 1 ends, and by
+/// then all three pieces are on their lines, so the group carries them in
+/// one join.
+struct OneJoinWorker {
+    write1: Arc<EventGate>,
+    decoy: Arc<EventGate>,
+}
+
+impl Worker for OneJoinWorker {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        if task.id == 1 && !self.write1.wait(Duration::from_secs(60)) {
+            return Err("the write of task 0 did not end in time".into());
+        }
+        if task.id == 2 && !self.decoy.wait(Duration::from_secs(60)) {
+            return Err("the write of task 1 did not end in time".into());
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn both_agents_finish_independent_pieces_in_one_join_with_one_run_of_the_checks() {
+    let t = Temp::new("one-join");
+    let (main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("one", vec!["one.txt".into(), "mod.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["two.txt".into()], vec![], false).unwrap();
+    board.add("three", vec!["mod.txt".into(), "three.txt".into()], vec![], false).unwrap();
+    // The check runs only for a join that changes one.txt or two.txt: it
+    // counts the runs of the checks. The decoy task 2 shares mod.txt with
+    // task 0, the same module, so B — the writer of task 0 — takes it and
+    // no Ready task of another module is tied to a ToJoin one; B is busy
+    // with the decoy (gated on the end of the write of task 1) while A
+    // writes task 1. The join runs when A's write of task 1 ends and A is
+    // idle: the pieces of tasks 0 and 1 are on their lines, so the group
+    // carries them in one join. The decoy's own join, if it runs apart,
+    // changes three.txt and runs only the second check.
+    let counter = t.root.join("counter");
+    let check = counting_check(&counter, vec!["one.txt".into(), "two.txt".into()]);
+    // A second check whose paths are the decoy's file: the decoy's join, if
+    // it runs apart, runs only this check and not the counted one.
+    let decoy_check = Check {
+        dir: ".".into(),
+        args: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+        paths: vec!["mod.txt".into()],
+    };
+    // A's write of task 1 waits for the end of the write of task 0, so
+    // B's piece is on its line first; the decoy of B waits for the end of
+    // the write of task 1, so B is busy until both pieces are on the lines.
+    let write1 = Arc::new(EventGate::new(What::Write, 0, 1, false));
+    let decoy = Arc::new(EventGate::new(What::Write, 1, 1, false));
+    let worker = OneJoinWorker {
+        write1: Arc::clone(&write1),
+        decoy: Arc::clone(&decoy),
+    };
+    let write1_sink = write1.sink();
+    let decoy_sink = decoy.sink();
+    let checks = [check, decoy_check];
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        &checks,
+        Duration::from_secs(60),
+        move |e: &Event| {
+            write1_sink(e);
+            decoy_sink(e)
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    assert_eq!(summary.board.state(1), State::Joined, "task 1");
+    assert_eq!(summary.board.state(2), State::Joined, "task 2");
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    // The checks ran once: the pieces joined in one join, with one run of
+    // the checks, not one after another.
+    let ran = std::fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(ran.lines().count(), 1, "check runs: {ran}");
+    // Main has the pieces.
+    assert!(read(&main_repo.join("one.txt")).contains("written"));
+    assert!(read(&main_repo.join("two.txt")).contains("written"));
+}
+
+/// The worker of the idle-wait test: the write of task 2 waits for the end
+/// of the join of task 0, so piece 0 is ToJoin while both agents write, and
+/// its join runs only when one agent is idle.
+struct IdleWait {
+    join_end: Arc<EventGate>,
+}
+
+impl Worker for IdleWait {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        if task.id == 2 && !self.join_end.wait(Duration::from_secs(60)) {
+            return Err("the join of task 0 did not end in time".into());
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn a_finished_piece_waits_while_both_agents_write_and_joins_when_one_is_idle() {
+    let t = Temp::new("idle-wait");
+    let (main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["two.txt".into()], vec![], true).unwrap();
+    board.add("three", vec!["three.txt".into()], vec![], false).unwrap();
+    // Piece 0 is ToJoin while both agents write: the join waits, and runs
+    // when the writer of piece 1 becomes idle.
+    let join_end = Arc::new(EventGate::new(What::Join, 0, 1, false));
+    let worker = IdleWait {
+        join_end: Arc::clone(&join_end),
+    };
+    let join_sink = join_end.sink();
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        &[],
+        Duration::from_secs(60),
+        move |e: &Event| join_sink(e),
+    )
+    .unwrap();
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    assert_eq!(summary.board.state(1), State::Joined, "task 1");
+    assert_eq!(summary.board.state(2), State::Joined, "task 2");
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    // Main has the pieces: the join of piece 0 ran while both agents
+    // wrote, and the rest joined after.
+    assert!(read(&main_repo.join("one.txt")).contains("written"));
+    assert!(read(&main_repo.join("two.txt")).contains("written"));
+    assert!(read(&main_repo.join("three.txt")).contains("written"));
+}
+
+/// The worker of the needs-now test: the write of task 2 waits for the end
+/// of the join of task 1, so the join of piece 1 — which the Ready task 3
+/// needs — runs while both agents write.
+struct NeedsNow {
+    join_end: Arc<EventGate>,
+}
+
+impl Worker for NeedsNow {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        if task.id == 2 && !self.join_end.wait(Duration::from_secs(60)) {
+            return Err("the join of task 0 did not end in time".into());
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn a_piece_that_another_module_needs_joins_at_once_while_both_agents_write() {
+    let t = Temp::new("needs-now");
+    let (main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["two.txt".into()], vec![], false).unwrap();
+    board.add("three", vec!["three.txt".into()], vec![], false).unwrap();
+    // Task 3 needs task 1: it is Ready and tied to the ToJoin piece of
+    // another module while both agents write.
+    board.add("needs one", vec!["four.txt".into()], vec![1], false).unwrap();
+    let join_end = Arc::new(EventGate::new(What::Join, 0, 1, false));
+    let worker = NeedsNow {
+        join_end: Arc::clone(&join_end),
+    };
+    let join_sink = join_end.sink();
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        &[],
+        Duration::from_secs(60),
+        move |e: &Event| join_sink(e),
+    )
+    .unwrap();
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    assert_eq!(summary.board.state(1), State::Joined, "task 1");
+    assert_eq!(summary.board.state(2), State::Joined, "task 2");
+    assert_eq!(summary.board.state(3), State::Joined, "task 3");
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    // The join of task 1 ran while task 2 was still being written: the
+    // piece the Ready task 3 needs joined at once.
+    assert!(read(&main_repo.join("two.txt")).contains("written"));
+    assert!(read(&main_repo.join("four.txt")).contains("written"));
+}
+
+/// The worker of the bad-group test: the write of task 1 leaves a marker
+/// the check rejects, and its fix removes the marker, so the good pieces of
+/// the group reach main and only the bad one goes to a fix.
+struct BadPiece {
+    reports: Mutex<Vec<String>>,
+}
+
+impl Worker for BadPiece {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        if task.id == 1 {
+            append(copy, "fail.marker", "x\n");
+        }
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, copy: &Path, _task: &Task, report: &str) -> Result<String, String> {
+        self.reports.lock().unwrap().push(report.to_string());
+        // The fix removes the marker, so the join passes the second time.
+        let marker = copy.join("fail.marker");
+        if marker.exists() {
+            std::fs::remove_file(&marker).unwrap();
+            git(copy, &["add", "-A"]);
+            git(copy, &["commit", "-qm", "remove marker"]);
+        }
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn a_group_with_one_bad_piece_sends_only_the_bad_one_to_a_fix() {
+    let t = Temp::new("bad-group");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    // Three tasks on one file: the board keeps them on one agent's line,
+    // and the group of their pieces fails as one join. Task 3 is on a file
+    // of its own: the other agent writes it, so both agents have work while
+    // the group is written, and the join runs on the group.
+    board.add("one", vec!["shared.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["shared.txt".into()], vec![], false).unwrap();
+    board.add("three", vec!["shared.txt".into()], vec![], false).unwrap();
+    board.add("four", vec!["four.txt".into()], vec![], false).unwrap();
+    let worker = BadPiece {
+        reports: Mutex::new(Vec::new()),
+    };
+    let check = Check {
+        dir: ".".into(),
+        args: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "if [ -f fail.marker ]; then echo marker present >&2; exit 1; else exit 0; fi"
+                .into(),
+        ],
+        paths: vec![],
+    };
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        std::slice::from_ref(&check),
+        Duration::from_secs(60),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    assert_eq!(summary.board.state(2), State::Joined, "task 2");
+    assert_eq!(summary.board.state(1), State::Joined, "task 1");
+    assert_eq!(summary.board.state(3), State::Joined, "task 3");
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    // Only the bad piece went to a fix, and its fix got the report.
+    assert_eq!(summary.fixes, 1, "fixes: {}", summary.fixes);
+    let reports = worker.reports.lock().unwrap().clone();
+    assert_eq!(reports.len(), 1, "fix calls: {reports:?}");
+    assert!(
+        reports[0].contains("marker present"),
+        "report was: {}",
+        reports[0]
+    );
+}
+
+/// The worker of the red-alone test: the write of task 2 leaves a marker
+/// the check rejects, and the write of task 3 waits for the end of the
+/// write of task 2, so B's line [0, 1, 2] is whole before the group join
+/// runs. The fix removes the marker, so the piece that takes the failure
+/// joins again.
+struct RedAlone {
+    gate: Arc<EventGate>,
+    fixed: Mutex<Vec<usize>>,
+}
+
+impl Worker for RedAlone {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        if task.id == 3 && !self.gate.wait(Duration::from_secs(60)) {
+            return Err("the write of task 2 did not end in time".into());
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        if task.id == 2 {
+            append(copy, "fail.marker", "x\n");
+        }
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, agent: Agent, copy: &Path, task: &Task, _report: &str) -> Result<String, String> {
+        self.fixed.lock().unwrap().push(task.id);
+        // The fix removes the marker, so the join passes the second time.
+        let marker = copy.join("fail.marker");
+        if marker.exists() {
+            std::fs::remove_file(&marker).unwrap();
+            git(copy, &["add", "-A"]);
+            git(copy, &["commit", "-qm", "remove marker"]);
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} fixed by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn a_piece_red_alone_and_green_with_the_next_piece_of_its_line_join_with_no_fix() {
+    let t = Temp::new("red-alone");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    // Three tasks on one file: B's line carries the three pieces. Task 3 is
+    // on a file of its own: A writes it, so A has work while B writes. The
+    // check is red with the piece of task 0 alone (0 written, 1 not) and
+    // with the marker of task 2; it is green with the pieces of tasks 0 and
+    // 1 together. The group join of B's line ends Red; the walk tries the
+    // shortest start [0] (red), then [0, 1] (green), and the two pieces join
+    // with no fix; the piece of task 2 takes the failure and its fix removes
+    // the marker.
+    board.add("one", vec!["shared.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["shared.txt".into()], vec![], false).unwrap();
+    board.add("three", vec!["shared.txt".into()], vec![], false).unwrap();
+    board.add("four", vec!["other.txt".into()], vec![], false).unwrap();
+    let gate = Arc::new(EventGate::new(What::Write, 2, 1, false));
+    let worker = RedAlone {
+        gate: Arc::clone(&gate),
+        fixed: Mutex::new(Vec::new()),
+    };
+    let gate_sink = gate.sink();
+    let check = Check {
+        dir: ".".into(),
+        args: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "if (grep -q '0 written' shared.txt && ! grep -q '1 written' shared.txt) || [ -f fail.marker ]; then echo red >&2; exit 1; else exit 0; fi".into(),
+        ],
+        paths: vec![],
+    };
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        std::slice::from_ref(&check),
+        Duration::from_secs(60),
+        move |e: &Event| gate_sink(e),
+    )
+    .unwrap();
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    assert_eq!(summary.board.state(1), State::Joined, "task 1");
+    assert_eq!(summary.board.state(2), State::Joined, "task 2");
+    assert_eq!(summary.board.state(3), State::Joined, "task 3");
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    // The pieces of tasks 0 and 1 joined with no fix: the walk found the
+    // longer start of their line green. Only the piece of task 2 took the
+    // failure, and its fix removed the marker.
+    assert_eq!(summary.fixes, 1, "fixes: {}", summary.fixes);
+    assert_eq!(*worker.fixed.lock().unwrap(), vec![2], "fixes ran for: {:?}", worker.fixed);
+}
+
+/// The worker of the no-shorter test: the write of task 2 (the decoy, a
+/// reviewed piece) waits for the end of the write of task 1, so the pieces
+/// of tasks 0 and 1 are on their lines — one per line — when the group join
+/// runs. The write of task 1 leaves a marker the check rejects; the fix
+/// removes the marker, so the piece that takes the failure joins again.
+struct NoShorter {
+    gate: Arc<EventGate>,
+    fixed: Mutex<Vec<usize>>,
+}
+
+impl Worker for NoShorter {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        if task.id == 2 && !self.gate.wait(Duration::from_secs(60)) {
+            return Err("the write of task 1 did not end in time".into());
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        if task.id == 1 {
+            append(copy, "fail.marker", "x\n");
+        }
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, agent: Agent, copy: &Path, task: &Task, _report: &str) -> Result<String, String> {
+        self.fixed.lock().unwrap().push(task.id);
+        // The fix removes the marker, so the join passes the second time.
+        let marker = copy.join("fail.marker");
+        if marker.exists() {
+            std::fs::remove_file(&marker).unwrap();
+            git(copy, &["add", "-A"]);
+            git(copy, &["commit", "-qm", "remove marker"]);
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} fixed by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn a_group_without_a_shorter_start_fails_as_today_without_a_loop() {
+    let t = Temp::new("no-shorter");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    // Task 0 is written by B and task 1 by A: the group is one piece per
+    // line, so no single line has a shorter start. The decoy task 2 is a
+    // reviewed piece of B, written after the write of task 1, so it is
+    // ToReview and adds no start to B's line. The write of task 1 leaves a
+    // marker the check rejects: the group ends Red and, no shorter start
+    // existing, the failure goes to the last task of the group as today —
+    // one fix runs, the group joins again, and the run ends without a loop
+    // of smaller joins.
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["two.txt".into()], vec![], false).unwrap();
+    board.add("three", vec!["three.txt".into()], vec![], true).unwrap();
+    let gate = Arc::new(EventGate::new(What::Write, 1, 1, false));
+    let worker = NoShorter {
+        gate: Arc::clone(&gate),
+        fixed: Mutex::new(Vec::new()),
+    };
+    let gate_sink = gate.sink();
+    let check = Check {
+        dir: ".".into(),
+        args: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "if [ -f fail.marker ]; then echo marker present >&2; exit 1; else exit 0; fi"
+                .into(),
+        ],
+        paths: vec![],
+    };
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        std::slice::from_ref(&check),
+        Duration::from_secs(60),
+        move |e: &Event| {
+            gate_sink(e)
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    assert_eq!(summary.board.state(1), State::Joined, "task 1");
+    assert_eq!(summary.board.state(2), State::Joined, "task 2");
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    assert!(summary.set_aside.is_empty(), "set_aside: {:?}", summary.set_aside);
+    // The group failed Red and no single line had a shorter start, so the
+    // failure went to one task as today: one fix ran, and the run ended
+    // without a loop of smaller joins.
+    assert_eq!(summary.fixes, 1, "fixes: {}", summary.fixes);
+    assert_eq!(*worker.fixed.lock().unwrap(), vec![1], "fixes ran for: {:?}", worker.fixed);
+}

@@ -178,6 +178,69 @@ fn dropped_puts_its_writing_reviewing_and_fixing_back() {
     assert_eq!(b.state(0), State::ToFix);
 }
 
+// The join-waits rule: a join that could start now waits while both agents
+// have work, and runs as soon as one agent is idle or another piece needs a
+// piece of another module.
+
+#[test]
+fn join_waits_holds_while_both_agents_have_work_and_runs_when_one_is_idle() {
+    let mut b = Board::new();
+    add(&mut b, &["a.rs"], vec![], false); // 0
+    add(&mut b, &["b.rs"], vec![], false); // 1
+    b.start(Agent::A, Order::Write(0)).unwrap();
+    b.start(Agent::B, Order::Write(1)).unwrap();
+    // Both agents are in a step: the join waits while both have work.
+    assert!(b.join_waits());
+    // A is idle now — in no step and next gives it Wait — so the join runs.
+    b.written(0, vec![]).unwrap();
+    assert!(!b.join_waits());
+    // An agent with an order has work too: A may write 2 now, while B is
+    // still in a step, so the wait holds.
+    add(&mut b, &["c.rs"], vec![], false); // 2
+    assert_eq!(b.next(Agent::A), Order::Write(2));
+    assert!(b.join_waits());
+}
+
+#[test]
+fn join_waits_never_waits_when_no_agent_can_start_one() {
+    let mut b = Board::new();
+    add(&mut b, &["a.rs"], vec![], false); // 0
+    b.start(Agent::A, Order::Write(0)).unwrap();
+    b.written(0, vec![]).unwrap();
+    // No agent is in a step and no agent can start one: both are idle, and
+    // the join never waits.
+    assert_eq!(b.next(Agent::A), Order::Wait);
+    assert_eq!(b.next(Agent::B), Order::Wait);
+    assert!(!b.join_waits());
+}
+
+#[test]
+fn join_waits_runs_at_once_when_a_ready_task_needs_a_to_join_piece() {
+    let mut b = Board::new();
+    add(&mut b, &["a.rs"], vec![], false); // 0, module 0
+    add(&mut b, &["b.rs"], vec![], false); // 1, module 1
+    add(&mut b, &["c.rs"], vec![], false); // 2, module 2
+    add(&mut b, &["d.rs"], vec![], false); // 3, module 3
+    add(&mut b, &["e.rs"], vec![0], false); // 4, needs 0: tied to it
+    b.start(Agent::A, Order::Write(0)).unwrap();
+    b.written(0, vec![]).unwrap(); // 0 ToJoin, line A [0]
+    // A goes on with 1 and B with 2: both have work, and 4 is Ready, tied
+    // to the ToJoin 0 of another module, so the join runs at once.
+    b.start(Agent::A, Order::Write(1)).unwrap();
+    b.start(Agent::B, Order::Write(2)).unwrap();
+    assert_eq!(b.state(4), State::Ready);
+    assert!(!b.join_waits());
+    // The tie stays while 0 is ToJoin and 4 is Ready: the join still runs.
+    b.written(1, vec![]).unwrap();
+    b.written(2, vec![]).unwrap();
+    assert!(!b.join_waits());
+    // When 0 is no longer ToJoin the tie is gone, and both agents have
+    // work: the wait holds.
+    b.join_failed(Join { agent: Agent::A, count: 1 }).unwrap();
+    assert_eq!(b.state(0), State::ToFix);
+    assert!(b.join_waits());
+}
+
 // The random run: a small generator, a fixed seed, and the four invariants
 // on every one of the 10,000 boards.
 
