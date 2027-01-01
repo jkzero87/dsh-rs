@@ -634,6 +634,14 @@ pub struct ChatState {
     /// line "(N of 2)"; a reply that was not cut — which the `tool/call`
     /// below marks — or a new turn restarts the count.
     auto_continues: u32,
+    /// Close-cut task (Juan 2026-12-31): the index of the newest
+    /// "Rustia was closed during this task." notice — a turn that ended
+    /// with an error starting "stdin closed:". `turn/start` clears it: the
+    /// cut is no longer the session's last turn then. The transcript
+    /// draws the "Continue" button under the newest cut notice while
+    /// nothing runs. The session log keeps the raw error; only the line
+    /// the window draws changes.
+    pub cut_notice: Option<usize>,
     /// "Go back" task: the turn number of the turn in progress, from
     /// `turn/start`'s `data.turn`. Every `user/message` that pushes a user
     /// bubble records it in `user_turns`, so a user message can name the
@@ -796,6 +804,8 @@ impl ChatState {
             approvals: HashMap::new(),
             turn_active: false,
             auto_continues: 0,
+            // Close-cut task: no cut notice yet.
+            cut_notice: None,
             current_turn: 0,
             user_turns: Vec::new(),
             todos: None,
@@ -1200,6 +1210,10 @@ impl ChatState {
                 // A new turn restarts the count of automatic continues of
                 // cut replies.
                 self.auto_continues = 0;
+                // Close-cut task (Juan 2026-12-31): a new turn is the
+                // session's latest — the cut notice's "Continue" button
+                // goes away with it.
+                self.cut_notice = None;
                 // The 2026-12-21 task: a new turn returns the task-list card
                 // to normal, stale or not.
                 self.todos_stale = false;
@@ -1267,6 +1281,16 @@ impl ChatState {
                             .and_then(|e| e.get("message"))
                             .and_then(Value::as_str);
                         Some(match message {
+                            // Close-cut task (Juan 2026-12-31): a turn the
+                            // window's close cut — the engine's
+                            // "stdin closed: ..." — says what happened in
+                            // the window's words; the raw error stays in
+                            // the session log. The notice marks the cut so
+                            // the transcript can offer "Continue" under it.
+                            Some(m) if m.starts_with("stdin closed:") => {
+                                self.cut_notice = Some(self.items.len());
+                                "Rustia was closed during this task.".to_string()
+                            }
                             Some(m) => format!("error: {m}"),
                             None => "error".to_string(),
                         })

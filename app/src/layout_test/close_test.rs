@@ -2,7 +2,10 @@
 //! window — one running task shows its title, Cancel keeps everything,
 //! "Close, keep the model" closes and runs no script, "Stop the model and
 //! close" runs the stop script once and closes after it (a failing script
-//! keeps the window open with its error).
+//! keeps the window open with its error) — and the cut turn's line: a
+//! "stdin closed: ..." turn ends says "Rustia was closed during this
+//! task." with a "Continue" button on the last turn only, and a click
+//! sends the continue message once.
 //!
 //! The model scripts are the fake folder's (the model control tests'
 //! pattern): the home override points `model_control` at them, so no real
@@ -317,3 +320,133 @@ async fn a_failing_stop_keeps_the_window_open_with_its_error(cx: &mut TestAppCon
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Test 4: a session whose last turn ended with "stdin closed: ..." shows
+/// the new line and the "Continue" button; a click sends the message
+/// once. An older cut turn shows the line without the button.
+#[gpui_kit::test]
+async fn the_cut_turn_shows_continue_and_sends_once(cx: &mut TestAppContext) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_nanos();
+    let rec = std::env::temp_dir().join(format!("dsh-rs-close-cut-{nanos}"));
+    let rec_path = rec.display().to_string();
+    let client = spawn_fake_sidebar_server(&rec_path, None, true);
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, Some(client), CWD.into(), cap.clone()))
+    })
+    .await;
+    // The initialize handshake: the view must be initialized to send.
+    pump_view_until(cx, &view, "the initialize answer", |v| v.initialized);
+    let session_id = cx.update(|app| view.read_with(app, |v, _| v.active.clone().expect("the active")));
+    // Two turns, both cut by the close: the first ends "stdin closed: ...",
+    // then a new turn starts and ends the same way.
+    let cut = |seq: u64| {
+        serde_json::json!({
+            "type": "turn/end",
+            "seq": seq,
+            "time": "2026-12-31T00:00:00Z",
+            "data": {
+                "turn": seq,
+                "reason": {
+                    "kind": "error",
+                    "error": {"message": "stdin closed: stopped before the next model step"}
+                }
+            }
+        })
+    };
+    let turn_start = |seq: u64| {
+        serde_json::json!({
+            "type": "turn/start", "seq": seq, "time": "2026-12-31T00:00:00Z",
+            "data": { "turn": seq }
+        })
+    };
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(
+                event_notification(&session_id, turn_start(1)),
+                cx,
+            );
+            v.on_server_msg(event_notification(&session_id, cut(2)), cx);
+            v.on_server_msg(
+                event_notification(&session_id, turn_start(3)),
+                cx,
+            );
+            v.on_server_msg(event_notification(&session_id, cut(4)), cx);
+        })
+    });
+    // The two notices: the new line, and the cut mark on the newest.
+    let (texts, cut_index) = cx.update(|app| {
+        view.read_with(app, |v, _| {
+            let chat = v.active_chat().expect("the active session");
+            let texts: Vec<String> = chat
+                .state
+                .items
+                .iter()
+                .filter(|item| item.kind == ItemKind::Notice)
+                .map(|item| item.text.clone())
+                .collect();
+            let cut_index = chat.state.items.len() - 1;
+            (texts, cut_index)
+        })
+    });
+    assert_eq!(
+        texts,
+        vec![
+            "Rustia was closed during this task.".to_string(),
+            "Rustia was closed during this task.".to_string()
+        ],
+        "both cut turns must show the new line, not the raw error"
+    );
+    assert_eq!(
+        cx.update(|app| view.read_with(app, |v, _| {
+            v.active_chat().unwrap().state.cut_notice
+        })),
+        Some(cut_index),
+        "the cut mark belongs to the newest cut turn"
+    );
+    // The newest cut turn draws the "Continue" button; the older one does
+    // not. The permission line stands under the button.
+    cx.update_window(_handle, |_, window, cx| {
+        window.render_frame(cx);
+        let _ = window.find(format!("continue-cut-{cut_index}")).bounds();
+        assert!(
+            window.try_find(format!("continue-cut-0")).is_none(),
+            "the older cut turn must not carry the button"
+        );
+    })
+    .unwrap();
+    // The click sends the continue message once, the same way the text
+    // box does, and the button goes away.
+    cx.update_window(_handle, |_, window, cx| {
+        window.click(format!("continue-cut-{cut_index}"), cx);
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let content = loop {
+        cx.run_until_parked();
+        let content = std::fs::read_to_string(&rec).unwrap_or_default();
+        if content.contains("Continue the task from where it stopped.") {
+            break content;
+        }
+        assert!(Instant::now() < deadline, "the continue message never reached the wire");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let count = content
+        .matches("Continue the task from where it stopped.")
+        .count();
+    assert_eq!(
+        count, 1,
+        "the click must send the message exactly once: {content}"
+    );
+    let button_gone = cx.update(|app| {
+        view.read_with(app, |v, _| {
+            v.active_chat().unwrap().state.cut_notice.is_none()
+        })
+    });
+    assert!(button_gone, "the button must go away after the click");
+    leak_client(cx, &view);
+    let _ = std::fs::remove_file(&rec);
+}

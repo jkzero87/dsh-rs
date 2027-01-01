@@ -246,6 +246,21 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Close-cut task (Juan 2026-12-31): the "Continue" button under the
+    /// "Rustia was closed during this task." line sends the continue
+    /// message the same way the text box does — through `send` — and the
+    /// button goes away with the cut mark. It does nothing while a turn
+    /// runs.
+    pub(crate) fn continue_cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_running() {
+            return;
+        }
+        if let Some(chat) = self.active_chat_mut() {
+            chat.state.cut_notice = None;
+        }
+        self.send("Continue the task from where it stopped.", window, cx);
+    }
+
     /// "Go back" task (Juan 2026-12-23): a user message's "Go back" opens a
     /// copy of the session that ends just before it, with the message's
     /// text back in the text box, not sent. Nothing happens when there is

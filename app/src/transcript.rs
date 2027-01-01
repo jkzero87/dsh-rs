@@ -370,12 +370,50 @@ impl ChatView {
             ItemKind::Reasoning => div().child(self.render_reasoning_row(addr, weak, cx)),
             ItemKind::AssistantText => div().child(self.render_text_row(addr, weak, cx)),
             ItemKind::ToolCall => div().child(self.render_tool_row(addr, weak, cx)),
-            ItemKind::Notice => div()
-                .w_full()
-                .px_4()
-                .text_sm()
-                .text_color(tokens.colors.muted_foreground)
-                .child(item.text.clone()),
+            ItemKind::Notice => {
+                // Close-cut task (Juan 2026-12-31): the notice of a turn
+                // the window's close cut — "Rustia was closed during this
+                // task." — is the session's newest cut and no turn runs:
+                // a "Continue" button stands under the line, sending the
+                // continue message the way the text box does, and one
+                // muted line under the button names the session's current
+                // permission. An older cut turn shows the line without
+                // the button.
+                let cut = chat.state.cut_notice == Some(index)
+                    && !chat.running
+                    && !chat.state.turn_running();
+                let mut col = div().w_full().px_4().flex().flex_col().gap(px(6.));
+                col = col.child(
+                    div()
+                        .text_sm()
+                        .text_color(tokens.colors.muted_foreground)
+                        .child(item.text.clone()),
+                );
+                if cut {
+                    let weak_cut = weak.clone();
+                    col = col.child(
+                        Button::new(format!("continue-cut-{index}"))
+                            .label("Continue")
+                            .primary()
+                            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                if let Some(view) = weak_cut.upgrade() {
+                                    view.update(cx, |view, cx| {
+                                        view.continue_cut(window, cx);
+                                    });
+                                }
+                            }),
+                    );
+                    let permission =
+                        format!("Permission: {}", if chat.auto_approve { "Auto" } else { "Ask" });
+                    col = col.child(
+                        div()
+                            .text_sm()
+                            .text_color(tokens.colors.muted_foreground)
+                            .child(permission),
+                    );
+                }
+                col
+            }
             // Approval card (piece 10 step 3): sits where the guarded tool
             // call is about to appear, shows the full command escaped and
             // scrollable (never truncated), the folder, plain access words,
