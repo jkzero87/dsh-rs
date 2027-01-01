@@ -163,7 +163,6 @@ Done today, each with its commit:
 **Still open**
 - The own draft model waits for more data; v3 stays in use.
 - think-stop stays on; that it saves time is not shown yet.
-- Model choice (item 4 of "Order of work").
 - Forget by use: measure again after 10 sessions with 6 or more prunes on the new engine.
 
 ## Order of work
@@ -171,7 +170,7 @@ Done today, each with its commit:
 1. [x] Files with @ and commands with /
 2. [x] Search, rename, archive and export sessions
 3. [x] Permission choice (Ask or Auto)
-4. [ ] Model choice
+4. [x] Model choice
 5. [x] Images and files done (pasted images Ctrl+V; dropped and picked files)
 6. [x] Questions with options
 7. [x] Go back to an earlier message

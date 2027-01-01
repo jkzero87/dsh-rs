@@ -155,6 +155,10 @@ target/release/engine-server --listen HOST:PORT --api-key-file PATH --model-name
 ( cd app && cargo build --release )      # app/target/release/dsh-app
 app/target/release/dsh-app                     # finds the engine walking up from the binary
 
+# Models: the text box's model menu lists ~/.config/dsh-rs/models (one path per
+# line; empty lines and #-comments skipped; a leading ~ is home) and starts the
+# model the user picks, switching from one to another.
+
 # Tests
 cargo test                                     # root workspace
 cd app && cargo test                           # window
