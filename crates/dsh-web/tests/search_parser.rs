@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use dsh_web::search::{
     merge_results, normalize_url, parse_bing_rss, parse_csdn, parse_exa, parse_juejin,
-    parse_keenable, parse_parallel, WebResult,
+    parse_keenable, parse_parallel, text_contains_term, WebResult,
 };
 
 fn fixture(name: &str) -> String {
@@ -119,6 +119,20 @@ fn normalize_url_drops_scheme_www_query_trailing_slash() {
     assert_eq!(normalize_url(bare).as_deref(), Some("example.com"));
     // an unknown host still normalizes; normalization never panics
     assert!(normalize_url("not a url").is_none());
+}
+
+#[test]
+fn term_match_accepts_digits_after_a_term_and_treats_underscore_as_separator() {
+    // digits may follow: versioned model names and GPU codes match
+    assert!(text_contains_term("Qwen3.5 部署实战", "Qwen"));
+    assert!(text_contains_term("Qwen4-35B 调优实录", "Qwen"));
+    assert!(text_contains_term("RTX50系驱动安装", "RTX"));
+    assert!(text_contains_term("rtx4090 性能实测", "RTX"));
+    // letters may not follow: no mid-word matches
+    assert!(!text_contains_term("google 搜索", "go"));
+    assert!(!text_contains_term("rustic 风格", "rust"));
+    // an underscore separates words
+    assert!(text_contains_term("modelcontextprotocol_rust-AI人工智能资源", "rust"));
 }
 
 fn wr(url: &str, title: &str) -> WebResult {

@@ -584,14 +584,17 @@ pub fn term_has_latin(term: &str) -> bool {
     term.chars().any(|c| c.is_ascii_alphabetic())
 }
 
-/// A word character for the whole-word term match: ASCII letters, digits, underscore.
+/// A word character for the term match: ASCII letters and digits. The underscore is a
+/// separator, not a word character.
 fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
+    c.is_ascii_alphabetic() || c.is_ascii_digit()
 }
 
 /// True when `text` contains `term`, any case. A term with Latin letters matches as a
-/// whole word (the characters around it are not word characters); a term without Latin
-/// letters matches as a plain substring.
+/// whole word: the character before it is not a word character (an underscore separates),
+/// and the character after it is not a letter — digits may follow, so "Qwen" matches
+/// "Qwen3.5" while "go" does not match "google". A term without Latin letters matches as
+/// a plain substring.
 pub fn text_contains_term(text: &str, term: &str) -> bool {
     let term = term.to_lowercase();
     let text = text.to_lowercase();
@@ -603,7 +606,8 @@ pub fn text_contains_term(text: &str, term: &str) -> bool {
         if text[i..].starts_with(&term) {
             let end = i + term.len();
             let before_ok = i == 0 || !is_word_char(text[..i].chars().next_back().unwrap());
-            let after_ok = end >= text.len() || !is_word_char(text[end..].chars().next().unwrap());
+            // after the term a digit is allowed ("Qwen3.5"); a letter is not ("google")
+            let after_ok = end >= text.len() || !text[end..].chars().next().unwrap().is_ascii_alphabetic();
             if before_ok && after_ok {
                 return true;
             }
