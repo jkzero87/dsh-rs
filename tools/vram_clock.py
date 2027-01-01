@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Memory clock offsets for the two RTX 5060 Ti cards, through NVML via ctypes.
+"""Memory and core clock offsets for the two RTX 5060 Ti cards, through NVML via ctypes.
 
 Standard library only; calls libnvidia-ml.so.1. Offsets are runtime state: they
 die with the driver and nothing here is saved for the next boot; no service is
 installed.
 
 Commands:
-  show                     per card: index, name, memory clock now and max, and
-                           for every pstate NVML reports: memory offset now, min, max
+  show                     per card: index, name, memory and core clock now and max, and
+                           for every pstate NVML reports: offset now, min, max (both clocks)
   set N                    apply memory offset N MHz to both cards, in the pstates
                            that accept it (needs root)
-  reset                    offset 0 on both cards (needs root)
-  steps LOG [--from-line N]
-                           stats of the "e5: stop prompt" lines of an engine log
+  core N                   apply core (graphics) offset N MHz to both cards, in the
+                           pstates that accept it (needs root)
+  reset                    offset 0 on memory and core on both cards (needs root)
+  core-reset               offset 0 on core on both cards (needs root)
+  steps LOG [--from-line N] [--to-line N]
+                           stats of the "e5: stop prompt" and "e5: length prompt" lines
+                           of an engine log
 
 NVML facts checked against NVIDIA's own nvml.h (/usr/local/cuda/include/nvml.h,
 CUDA 13.1) and docs.nvidia.com/deploy/nvml-api:
@@ -25,7 +29,12 @@ CUDA 13.1) and docs.nvidia.com/deploy/nvml-api:
     offset out                        (nvml.h line 6055; docs group__nvmlDeviceQueries)
   - nvmlDeviceSetClockOffsets(device, info): type, pstate and clockOffsetMHz in;
     requires privileged user          (nvml.h lines 6057-6077)
-  - NVML_CLOCK_MEM = 2                (nvml.h lines 1088-1096)
+  - clock type in, per domain: NVML_CLOCK_GRAPHICS = 0 is the core/graphics clock
+    domain and NVML_CLOCK_MEM = 2 the memory domain; the offset calls take the type
+    in the struct, so the core commands pass NVML_CLOCK_GRAPHICS
+                            (nvml.h lines 1088-1096; the deprecated nvmlDeviceSet/
+                             GetGpcClkVfOffset path, nvml.h 8989 and 6014, is the
+                             same graphics domain)
   - NVML_MAX_GPU_PERF_PSTATES = 16    (nvml.h line 1129)
 """
 
@@ -35,7 +44,8 @@ import re
 import sys
 
 NVML_SUCCESS = 0
-NVML_CLOCK_MEM = 2
+NVML_CLOCK_GRAPHICS = 0  # core / graphics clock domain
+NVML_CLOCK_MEM = 2       # memory clock domain
 MAX_PSTATES = 16  # NVML_MAX_GPU_PERF_PSTATES
 
 # struct nvmlClockOffset_v1_t, nvml.h lines 1158-1166. All fields 4 bytes, so
@@ -94,26 +104,38 @@ def cards(lib):
     return out
 
 
-def one_clock(lib, h, fn):
+def one_clock(lib, h, fn, ctype):
     v = ctypes.c_uint()
-    check(fn(h, NVML_CLOCK_MEM, ctypes.byref(v)), "clock query")
+    check(fn(h, ctype, ctypes.byref(v)), "clock query")
     return v.value
 
 
-def pstate_offsets(lib, h):
-    """{pstate: ClockOffset} for the pstates NVML reports memory offsets for."""
+def pstate_offsets(lib, h, ctype):
+    """{pstate: ClockOffset} for the pstates NVML reports offsets for, one clock
+    domain (`ctype` is NVML_CLOCK_MEM or NVML_CLOCK_GRAPHICS)."""
     out = {}
     for p in range(MAX_PSTATES):
-        info = ClockOffset(CLOCK_OFFSET_V1, NVML_CLOCK_MEM, p, 0, 0, 0)
+        info = ClockOffset(CLOCK_OFFSET_V1, ctype, p, 0, 0, 0)
         rc = lib.nvmlDeviceGetClockOffsets(h, ctypes.byref(info))
         if rc == NVML_SUCCESS:
             out[p] = info
     return out
 
 
-def set_offset(lib, h, p, mhz):
-    info = ClockOffset(CLOCK_OFFSET_V1, NVML_CLOCK_MEM, p, mhz, 0, 0)
+def set_offset(lib, h, p, mhz, ctype):
+    info = ClockOffset(CLOCK_OFFSET_V1, ctype, p, mhz, 0, 0)
     return lib.nvmlDeviceSetClockOffsets(h, ctypes.byref(info))
+
+
+def uniform(states):
+    """True if every pstate in `states` has the same offset now/min/max."""
+    if not states:
+        return False
+    first = next(iter(states.values()))
+    return all(o.clockOffsetMHz == first.clockOffsetMHz
+               and o.minClockOffsetMHz == first.minClockOffsetMHz
+               and o.maxClockOffsetMHz == first.maxClockOffsetMHz
+               for o in states.values())
 
 
 def require_root(argv):
@@ -123,86 +145,134 @@ def require_root(argv):
     sys.exit(2)
 
 
-def cmd_show(lib):
-    for idx, name, h in cards(lib):
-        now = one_clock(lib, h, lib.nvmlDeviceGetClockInfo)
-        top = one_clock(lib, h, lib.nvmlDeviceGetMaxClockInfo)
-        print(f"GPU {idx}: {name}")
-        print(f"  memory clock now: {now} MHz, max: {top} MHz")
-        states = pstate_offsets(lib, h)
-        if not states:
-            print("  no performance state reports a memory offset")
+def show_offsets(lib, h, ctype, what):
+    states = pstate_offsets(lib, h, ctype)
+    if not states:
+        print(f"  no performance state reports a {what}")
+        return
+    if uniform(states):
+        o = next(iter(states.values()))
+        print(f"  all {len(states)} pstates: offset now {o.clockOffsetMHz:+d} MHz, "
+              f"min {o.minClockOffsetMHz:+d} MHz, max {o.maxClockOffsetMHz:+d} MHz")
+    else:
         for p, o in states.items():
             print(f"  pstate {p}: offset now {o.clockOffsetMHz:+d} MHz, "
                   f"min {o.minClockOffsetMHz:+d} MHz, max {o.maxClockOffsetMHz:+d} MHz")
 
 
-def apply_both(lib, table, mhz, label):
-    """Set `mhz` on every reported pstate that accepts it, on both cards.
-    On any failure, put both cards back to what `before` holds."""
-    before = {h: pstate_offsets(lib, h) for _i, _n, h in table}
+def cmd_show(lib):
+    for idx, name, h in cards(lib):
+        print(f"GPU {idx}: {name}")
+        mem_now = one_clock(lib, h, lib.nvmlDeviceGetClockInfo, NVML_CLOCK_MEM)
+        mem_top = one_clock(lib, h, lib.nvmlDeviceGetMaxClockInfo, NVML_CLOCK_MEM)
+        print(f"  memory clock now: {mem_now} MHz, max: {mem_top} MHz")
+        show_offsets(lib, h, NVML_CLOCK_MEM, "memory offset")
+        core_now = one_clock(lib, h, lib.nvmlDeviceGetClockInfo, NVML_CLOCK_GRAPHICS)
+        core_top = one_clock(lib, h, lib.nvmlDeviceGetMaxClockInfo, NVML_CLOCK_GRAPHICS)
+        print(f"  core clock now: {core_now} MHz, max: {core_top} MHz")
+        show_offsets(lib, h, NVML_CLOCK_GRAPHICS, "core offset")
+
+
+def snapshot(lib, table, ctype):
+    """({handle_value: {pstate: ClockOffset}}, {handle_value: handle}) for one
+    clock domain, taken before any write so a failure can be undone."""
+    states, handles = {}, {}
+    for _i, _n, h in table:
+        states[h.value] = pstate_offsets(lib, h, ctype)
+        handles[h.value] = h
+    return states, handles
+
+
+def rollback(lib, states, handles, ctype):
+    for hval, per_state in states.items():
+        h = handles[hval]
+        for p, o in per_state.items():
+            set_offset(lib, h, p, o.clockOffsetMHz, ctype)
+
+
+def report(lib, table, before, ctype, label):
+    for idx, _name, h in table:
+        after = pstate_offsets(lib, h, ctype)
+        if uniform(after):
+            o = next(iter(after.values()))
+            print(f"card {idx}: offset now {o.clockOffsetMHz:+d} MHz on all "
+                  f"{len(after)} pstates (min {o.minClockOffsetMHz:+d}, "
+                  f"max {o.maxClockOffsetMHz:+d})")
+        else:
+            for p, o in after.items():
+                was = before[h.value][p].clockOffsetMHz
+                print(f"card {idx} pstate {p}: offset {was:+d} -> "
+                      f"{o.clockOffsetMHz:+d} MHz "
+                      f"(min {o.minClockOffsetMHz:+d}, max {o.maxClockOffsetMHz:+d})")
+
+
+def apply_offset(lib, table, ctype, mhz, label):
+    """Apply offset `mhz` of clock domain `ctype` to both cards, in every reported
+    pstate that accepts it. Refuse below 0 or above the maximum a card reports;
+    on any failure put both cards back to what the snapshot holds."""
+    if mhz < 0:
+        print(f"{label}: refusing a negative offset ({mhz} MHz)")
+        sys.exit(1)
+    before, handles = snapshot(lib, table, ctype)
+    for idx, _name, h in table:
+        states = before[h.value]
+        if not states:
+            print(f"{label}: card {idx} reports no offset states for this clock")
+            sys.exit(1)
+        top = max(o.maxClockOffsetMHz for o in states.values())
+        if mhz > top:
+            print(f"{label}: refusing {mhz} MHz; card {idx} reports max {top} MHz")
+            sys.exit(1)
     applied = []
     for idx, _name, h in table:
-        for p, o in before[h].items():
+        for p, o in before[h.value].items():
             if o.minClockOffsetMHz <= mhz <= o.maxClockOffsetMHz:
-                rc = set_offset(lib, h, p, mhz)
+                rc = set_offset(lib, h, p, mhz, ctype)
                 if rc != NVML_SUCCESS:
                     print(f"{label}: card {idx} pstate {p} failed (NVML error {rc}); "
                           "putting both cards back")
-                    rollback(lib, before)
+                    rollback(lib, before, handles, ctype)
                     sys.exit(1)
                 applied.append((idx, p))
     if not applied:
         print(f"{label}: no pstate on any card accepts {mhz} MHz")
         sys.exit(1)
-    for idx, _name, h in table:
-        after = pstate_offsets(lib, h)
-        for p, o in after.items():
-            was = before[h][p].clockOffsetMHz
-            print(f"card {idx} pstate {p}: offset {was:+d} -> {o.clockOffsetMHz:+d} MHz "
-                  f"(min {o.minClockOffsetMHz:+d}, max {o.maxClockOffsetMHz:+d})")
+    report(lib, table, before, ctype, label)
 
 
-def rollback(lib, before):
-    for h, states in before.items():
-        for p, o in states.items():
-            set_offset(lib, h, p, o.clockOffsetMHz)
+def parse_n(label, n_str):
+    try:
+        return int(n_str)
+    except ValueError:
+        print(f"{label}: {n_str} is not an integer")
+        sys.exit(1)
 
 
 def cmd_set(lib, n_str):
-    try:
-        n = int(n_str)
-    except ValueError:
-        print(f"set: {n_str} is not an integer")
-        sys.exit(1)
-    if n < 0:
-        print(f"set: refusing a negative offset ({n} MHz)")
-        sys.exit(1)
-    table = cards(lib)
-    for idx, _name, h in table:
-        states = pstate_offsets(lib, h)
-        if not states:
-            print(f"set: card {idx} reports no memory offset states")
-            sys.exit(1)
-        top = max(o.maxClockOffsetMHz for o in states.values())
-        if n > top:
-            print(f"set: refusing {n} MHz; card {idx} reports max {top} MHz")
-            sys.exit(1)
-    apply_both(lib, table, n, "set")
+    apply_offset(lib, cards(lib), NVML_CLOCK_MEM, parse_n("set", n_str), "set")
+
+
+def cmd_core(lib, n_str):
+    apply_offset(lib, cards(lib), NVML_CLOCK_GRAPHICS, parse_n("core", n_str), "core")
 
 
 def cmd_reset(lib):
-    apply_both(lib, cards(lib), 0, "reset")
+    apply_offset(lib, cards(lib), NVML_CLOCK_MEM, 0, "reset")
+    apply_offset(lib, cards(lib), NVML_CLOCK_GRAPHICS, 0, "reset")
+
+
+def cmd_core_reset(lib):
+    apply_offset(lib, cards(lib), NVML_CLOCK_GRAPHICS, 0, "core-reset")
 
 
 E5 = re.compile(
-    r"e5: stop prompt (\d+) = (\d+) reused \+ (\d+) read in ([\d.]+) ms, "
+    r"e5: (?:stop|length) prompt (\d+) = (\d+) reused \+ (\d+) read in ([\d.]+) ms, "
     r"(\d+) tokens in ([\d.]+) ms \(([\d.]+) tok/s\), "
     r"drafts (\d+)/(\d+) in (\d+) windows"
 )
 
 
-def cmd_steps(path, from_line):
+def cmd_steps(path, from_line, to_line):
     rows = []
     last_line = 0
     with open(path, encoding="utf-8", errors="replace") as f:
@@ -210,6 +280,8 @@ def cmd_steps(path, from_line):
             last_line = lineno
             if lineno <= from_line:
                 continue
+            if to_line is not None and lineno > to_line:
+                break
             m = E5.search(line)
             if m:
                 tokens, ms, acc, off, win = int(m.group(5)), float(m.group(6)), \
@@ -219,6 +291,8 @@ def cmd_steps(path, from_line):
     print(f"log: {path}")
     if from_line:
         print(f"lines skipped: {from_line} (reading from line {from_line + 1})")
+    if to_line is not None:
+        print(f"lines limited to: {to_line}")
     block("all replies", rows)
     block("below 3 drafts proposed per window", [r for r in rows if r[5] < 3])
     block("3 to 4 drafts proposed per window", [r for r in rows if 3 <= r[5] <= 4])
@@ -249,23 +323,36 @@ def main():
     argv = sys.argv[1:]
     if not argv:
         print(__doc__.strip().splitlines()[0])
-        print("usage: vram_clock.py show | set N | reset | steps LOG [--from-line N]")
+        print("usage: vram_clock.py show | set N | core N | reset | core-reset "
+              "| steps LOG [--from-line N] [--to-line N]")
         sys.exit(2)
     cmd = argv[0]
     if cmd == "steps":
         if len(argv) < 2:
-            print("usage: vram_clock.py steps LOG [--from-line N]")
+            print("usage: vram_clock.py steps LOG [--from-line N] [--to-line N]")
             sys.exit(2)
-        from_line = 0
+        from_line, to_line = 0, None
         rest = argv[2:]
-        if rest and rest[0] == "--from-line":
-            if len(rest) < 2:
-                print("--from-line needs a number")
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--from-line":
+                if i + 1 >= len(rest):
+                    print("--from-line needs a number")
+                    sys.exit(2)
+                from_line = int(rest[i + 1])
+                i += 2
+            elif rest[i] == "--to-line":
+                if i + 1 >= len(rest):
+                    print("--to-line needs a number")
+                    sys.exit(2)
+                to_line = int(rest[i + 1])
+                i += 2
+            else:
+                print(f"steps: unknown option {rest[i]}")
                 sys.exit(2)
-            from_line = int(rest[1])
-        cmd_steps(argv[1], from_line)
+        cmd_steps(argv[1], from_line, to_line)
         return
-    if cmd in ("set", "reset"):
+    if cmd in ("set", "core", "reset", "core-reset"):
         require_root(argv[:2])
     lib = load_nvml()
     rc = lib.nvmlInit_v2()
@@ -279,8 +366,15 @@ def main():
             print("usage: vram_clock.py set N")
             sys.exit(2)
         cmd_set(lib, argv[1])
+    elif cmd == "core":
+        if len(argv) < 2:
+            print("usage: vram_clock.py core N")
+            sys.exit(2)
+        cmd_core(lib, argv[1])
     elif cmd == "reset":
         cmd_reset(lib)
+    elif cmd == "core-reset":
+        cmd_core_reset(lib)
     else:
         print(f"unknown command: {cmd}")
         sys.exit(2)
