@@ -103,6 +103,14 @@ struct Inner {
     /// The engine's INFO line carries more_grammar=1: a run after a MORE goes
     /// on with the grammar where the reply was. Without it no reply is sliced.
     slices: bool,
+    /// The engine's vocabulary size, from its INFO line (`logit_bias=<n_vocab>`),
+    /// when the engine reports one: what `--word-bias` is checked against
+    /// ([`Driver::set_word_bias`]). The fake engines of the test suite do not
+    /// print it, so this is None there and word-bias is never set on them.
+    vocab: Option<usize>,
+    /// The server's `--word-bias` list, set once at startup
+    /// ([`Driver::set_word_bias`]) and carried on every thinking request's BGEN.
+    word_bias: Mutex<Option<String>>,
 }
 
 /// E5: the state of the driver's active run, guarded by [`Inner::active_run`].
@@ -282,6 +290,7 @@ impl Driver {
         // Startup: the lines up to and including READY, and the context size
         // from the INFO lines (`INFO logit_bias=… context=131072 …`).
         let mut context: Option<u32> = None;
+        let mut vocab: Option<usize> = None;
         let mut slices = false;
         let lines = rx;
         loop {
@@ -305,10 +314,23 @@ impl Driver {
                     .next()
                     .and_then(|v| v.parse().ok());
             }
+            // The INFO line's `logit_bias=` word carries the engine's vocabulary
+            // size (session_engine.cpp's print_info): what --word-bias is checked
+            // against.
+            if vocab.is_none() {
+                vocab = line
+                    .split_whitespace()
+                    .filter_map(|w| w.strip_prefix("logit_bias="))
+                    .next()
+                    .and_then(|v| v.parse().ok());
+            }
         }
         let context = context.ok_or_else(|| {
             io::Error::other("the engine's INFO lines carry no context= size")
         })?;
+        // The vocabulary is optional: the real engine reports it, the fake test
+        // engines do not. It is only needed to check --word-bias, which those
+        // engines never carry.
 
         let tok_dir = std::env::var("DSH_TOKENIZER_DIR").map_err(|_| {
             io::Error::new(
@@ -340,6 +362,8 @@ impl Driver {
                 engine_fatal: AtomicBool::new(false),
                 think_stop: AtomicBool::new(false),
                 slices,
+                vocab,
+                word_bias: Mutex::new(None),
             }),
         })
     }
@@ -360,6 +384,24 @@ impl Driver {
     pub fn set_think_stop(&self, on: bool) -> bool {
         self.inner.think_stop.store(on, Ordering::SeqCst);
         self.inner.slices
+    }
+
+    /// Sets the server's `--word-bias` list (`id:value,id:value`), checked
+    /// against the engine's vocabulary by Basalt's logit_bias rules
+    /// ([`engine_wire::check_word_bias`]). On success every later request that
+    /// thinks carries `logit_bias=` on its BGEN line; an effort-off request does
+    /// not. Returns each pair's id and value as written (for the startup log).
+    /// A bad list is the `Err`.
+    pub fn set_word_bias(&self, list: &str) -> io::Result<Vec<(u32, String)>> {
+        let vocab = self.inner.vocab.ok_or_else(|| {
+            io::Error::other("word-bias: the engine reports no vocabulary (no logit_bias= INFO word)")
+        })?;
+        let pairs = engine_wire::check_word_bias(list, vocab)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("word-bias: {e}")))?;
+        if let Ok(mut wb) = self.inner.word_bias.lock() {
+            *wb = Some(list.to_string());
+        }
+        Ok(pairs)
     }
 
     /// One chat request, start to finish, blocking: PROMPT -> reply -> PMATCH
@@ -493,7 +535,17 @@ impl Driver {
         }
         // The wire command carries no line terminator; the driver frames it
         // (the engine reads stdin line by line and would block without one).
-        let mut bgen = bgen_cmd(request, &self.inner.cfg, handle);
+        // The server's --word-bias rides on a thinking request's BGEN as the
+        // logit_bias key (engine_wire::bias_key); the config copy carries it,
+        // the engine's own cfg stays as it is.
+        let mut bgen_cfg = self.inner.cfg.clone();
+        {
+            let wb = self.inner.word_bias.lock().unwrap();
+            if let Some(bias) = wb.as_ref() {
+                bgen_cfg.word_bias = Some(bias.clone());
+            }
+        }
+        let mut bgen = bgen_cmd(request, &bgen_cfg, handle);
         bgen.push(b'\n');
         // The max_new the BGEN carries ("BGEN 0 <max><keys> #<handle>", every
         // key starting with a space, so the third word is the max alone): the

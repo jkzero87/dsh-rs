@@ -136,6 +136,21 @@ if [[ -f $ENGINE_FILE_CONFIG && -s $ENGINE_FILE_CONFIG ]]; then
 fi
 ENGINE_LINE="engine file in use: $ENGINE_FILE"
 echo "$ENGINE_LINE"
+# Override, the way MODEL and ENGINE are chosen above: if ~/.config/dsh-rs/word-bias exists and is not
+# empty, its first line is the --word-bias list (id:value,id:value). Without the file, engine-server gets
+# no --word-bias and the request line stays as today. The argument rides on the engine-server command, so
+# the same one line serves the joined engine (ENGINE_GPU=both) and one engine per card.
+WORD_BIAS_LINE=""
+WORD_BIAS_ARG=()
+WORD_BIAS_FILE=~/.config/dsh-rs/word-bias
+if [[ -f $WORD_BIAS_FILE && -s $WORD_BIAS_FILE ]]; then
+  IFS= read -r WORD_BIAS < "$WORD_BIAS_FILE" || true
+  if [[ -n $WORD_BIAS ]]; then
+    WORD_BIAS_ARG=(--word-bias "$WORD_BIAS")
+    WORD_BIAS_LINE="word-bias in use: $WORD_BIAS"
+    echo "$WORD_BIAS_LINE"
+  fi
+fi
 if [[ ! -x $REPO/target/release/engine-server ]]; then
   echo "no $REPO/target/release/engine-server; build it first (cargo build --release -p engine-server)" >&2
   exit 1
@@ -174,14 +189,15 @@ if [[ -n $holders ]]; then
 fi
 
 LOG=~/logs/${LOG_NAME}_$STAMP.log
-# The model and engine lines go at the top of the log; the server appends after them.
-{ echo "$MODEL_LINE"; echo "$ENGINE_LINE"; } >> "$LOG"
+# The model, engine and word-bias lines go at the top of the log; the server appends after them.
+{ echo "$MODEL_LINE"; echo "$ENGINE_LINE"; [[ -n $WORD_BIAS_LINE ]] && echo "$WORD_BIAS_LINE"; } >> "$LOG"
 WATCH_GPU=$GPU E5_MODE=serve DSH_TOKENIZER_DIR="$REPO/scratch/e2/tok" \
   setsid nohup "$REPO/tools/engine_watch.sh" \
   "$REPO/target/release/engine-server" \
   --listen 0.0.0.0:$PORT \
   --api-key-file "$KEYFILE" \
   --model-name "$MODEL_NAME" \
+  "${WORD_BIAS_ARG[@]}" \
   -- "$ENGINE_FILE" \
   --serve --model "$MODEL" \
   --max-context $CTX --kv int8 --drafter dflash2 \

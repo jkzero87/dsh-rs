@@ -37,6 +37,7 @@ pub use sse::{ChatStream, PromptInfo};
 /// top_p, top_k, min_p, the penalties, penalty_last_n, seed); a request field
 /// that is present and not null wins over its default (service_core.py:471-481
 /// `with_defaults`).
+#[derive(Clone)]
 pub struct WireConfig {
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
@@ -63,6 +64,10 @@ pub struct WireConfig {
     /// thinking switch (`--reasoning-effort`; thinking_kwargs,
     /// service_prompt.py:147-153). None: the server names no default.
     pub default_reasoning_effort: Option<&'static str>,
+    /// The server's `--word-bias` list, `id:value,id:value`, carried on the
+    /// request line as the `logit_bias` key (request_parse.cpp:87). None: the
+    /// option is off and the line is built byte for byte as before.
+    pub word_bias: Option<String>,
 }
 
 /// The values Basalt 0.9.0 used for this model in the E4 recordings: the
@@ -85,6 +90,7 @@ pub const RECORDED_SERVER: WireConfig = WireConfig {
     grammar: true,
     reasoning_budget_tokens: None,
     default_reasoning_effort: None,
+    word_bias: None,
 };
 
 /// The server that produced scratch/e4/oracle-1: manifiestate_qwen4 starts
@@ -109,6 +115,7 @@ pub const ORACLE_SERVER: WireConfig = WireConfig {
     grammar: true,
     reasoning_budget_tokens: Some(16384),
     default_reasoning_effort: Some("medium"),
+    word_bias: None,
 };
 
 /// The engine rejects prompt + max_new + 8 > context (serve/prompt.py:12).
@@ -136,7 +143,8 @@ pub fn gent(request: &Value, cfg: &WireConfig) -> Vec<u8> {
     // fit_max_tokens (service_prompt.py:257).
     let clip_text = unset || cfg.fit_max_tokens;
 
-    let keys = sampling_keys(request, cfg);
+    let mut keys = sampling_keys(request, cfg);
+    keys.push_str(&bias_key(cfg, thinking_on(request, cfg)));
 
     let mut out: Vec<u8> = Vec::with_capacity(body.len() + keys.len() + 128);
     out.extend_from_slice(b"GENT ");
@@ -284,11 +292,126 @@ pub fn bgen_cmd(request: &Value, cfg: &WireConfig, handle: i64) -> Vec<u8> {
     // process_batch.py:47-49: keys, then clip=1 when ids.clip.
     let clip_text = unset || cfg.fit_max_tokens;
     let mut keys = sampling_keys(request, cfg);
+    keys.push_str(&bias_key(cfg, thinking));
     keys.push_str(&grammar_key(request, cfg, thinking));
     if clip_text {
         keys.push_str(" clip=1");
     }
     format!("BGEN 0 {left}{keys} #{handle}").into_bytes()
+}
+
+/// The ` logit_bias=<list>` key (request_parse.cpp:87): the server's `--word-bias`
+/// list, carried only by a request that thinks. Empty when the option is off or
+/// the request does not think (an effort-off reply).
+fn bias_key(cfg: &WireConfig, thinking: bool) -> String {
+    match &cfg.word_bias {
+        Some(bias) if thinking => format!(" logit_bias={bias}"),
+        _ => String::new(),
+    }
+}
+
+/// Basalt's `parse_logit_bias` (core/logit_bias.hpp) as a check: the server's
+/// `--word-bias` list, `id:value,id:value`, validated against the engine's
+/// vocabulary before the first request. Returns each pair's id and the value as
+/// written (for the startup log); a bad list is the `Err` carrying Basalt's text.
+pub fn check_word_bias(text: &str, vocab: usize) -> Result<Vec<(u32, String)>, String> {
+    if text.is_empty() || vocab == 0 {
+        return Err("empty logit_bias or invalid vocabulary".to_string());
+    }
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut seen = vec![false; vocab];
+    let mut out: Vec<(u32, String)> = Vec::new();
+    let mut banned = 0usize;
+    loop {
+        // The id starts with a digit (logit_bias.hpp:23).
+        if pos >= bytes.len() || !bytes[pos].is_ascii_digit() {
+            return Err("invalid logit_bias token id".to_string());
+        }
+        let id_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        // The id is followed by ':', lies inside the vocabulary and is not repeated.
+        if pos >= bytes.len() || bytes[pos] != b':' {
+            return Err("logit_bias id outside the vocabulary, repeated, or missing ':'".to_string());
+        }
+        let id: u64 = text[id_start..pos]
+            .parse()
+            .map_err(|_| "logit_bias id outside the vocabulary, repeated, or missing ':'".to_string())?;
+        pos += 1;
+        if id as usize >= vocab || seen[id as usize] {
+            return Err("logit_bias id outside the vocabulary, repeated, or missing ':'".to_string());
+        }
+        // The value is a finite number in -100..100, followed by ',' or the end.
+        let val_start = pos;
+        scan_float(bytes, &mut pos);
+        if pos == val_start {
+            return Err("invalid logit_bias value (expected -100..100)".to_string());
+        }
+        let raw = &text[val_start..pos];
+        let value: f64 = raw
+            .parse()
+            .map_err(|_| "invalid logit_bias value (expected -100..100)".to_string())?;
+        if !value.is_finite() || !(-100.0..=100.0).contains(&value) {
+            return Err("invalid logit_bias value (expected -100..100)".to_string());
+        }
+        if pos < bytes.len() && bytes[pos] != b',' {
+            return Err("invalid logit_bias value (expected -100..100)".to_string());
+        }
+        seen[id as usize] = true;
+        banned += (value == -100.0) as usize;
+        out.push((id as u32, raw.to_string()));
+        if pos >= bytes.len() {
+            break;
+        }
+        pos += 1;
+    }
+    if banned == vocab {
+        return Err("logit_bias bans the entire vocabulary".to_string());
+    }
+    Ok(out)
+}
+
+/// Scan a C `strtof`-style float from `bytes[*pos..]`, advancing `pos`: an
+/// optional sign, digits with at most one '.', and an optional exponent. It
+/// stops at the first byte that cannot continue the number (strtof leaves its
+/// `end` there); a value with no digit consumes nothing.
+fn scan_float(bytes: &[u8], pos: &mut usize) {
+    let mut p = *pos;
+    if p < bytes.len() && (bytes[p] == b'+' || bytes[p] == b'-') {
+        p += 1;
+    }
+    let mut digits = 0;
+    while p < bytes.len() && bytes[p].is_ascii_digit() {
+        p += 1;
+        digits += 1;
+    }
+    if p < bytes.len() && bytes[p] == b'.' {
+        p += 1;
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            p += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return; // strtof consumed nothing: the caller sees pos unchanged
+    }
+    if p < bytes.len() && (bytes[p] == b'e' || bytes[p] == b'E') {
+        let mut q = p + 1;
+        if q < bytes.len() && (bytes[q] == b'+' || bytes[q] == b'-') {
+            q += 1;
+        }
+        let mut edigits = 0;
+        while q < bytes.len() && bytes[q].is_ascii_digit() {
+            q += 1;
+            edigits += 1;
+        }
+        if edigits > 0 {
+            p = q;
+        }
+    }
+    *pos = p;
 }
 
 /// The request's own max_new: the value the request asks for, capped by the
@@ -1483,5 +1606,83 @@ mod tests {
         assert_eq!(py_json_ascii(&v), "{\"s\":\"a\\u2019b c\\td\\ud83d\\ude00\"}");
         let key = format!(" grammar={}", py_json_ascii(&v).replace(' ', "\\u0020"));
         assert!(!key[" grammar=".len()..].contains(' '), "{key}");
+    }
+
+    // --word-bias: Basalt's logit_bias rules (core/logit_bias.hpp) as the
+    // check_word_bias the server runs at startup. The checked list (the 18
+    // forms of tools/word-bias.example) parses to its pairs, ids and values as
+    // written.
+    #[test]
+    fn word_bias_parses_the_checked_list() {
+        let list = "50821:-4,32645:-4,3404:-4,77264:-4,85152:-4,84485:-4,13784:-4,13428:-4,3850:-4,1921:-4,20734:-4,10380:-4,6970:-4,37781:-4,73071:-4,62586:-4,88842:-4,37201:-4";
+        let pairs = check_word_bias(list, 248320).expect("a valid list");
+        assert_eq!(pairs.len(), 18);
+        assert_eq!(pairs[0], (50821u32, "-4".to_string()));
+        assert_eq!(pairs[17], (37201u32, "-4".to_string()));
+        // A value outside the -4 set is kept as written, and 0 and -100 parse.
+        let pairs = check_word_bias("1:0,2:-100,3:2.5e1", 100).unwrap();
+        assert_eq!(pairs[0].1, "0");
+        assert_eq!(pairs[1].1, "-100");
+        assert_eq!(pairs[2].1, "2.5e1");
+    }
+
+    // One failure per rule of Basalt's parser, each with its text.
+    #[test]
+    fn word_bias_rejects_bad_lists() {
+        assert_eq!(check_word_bias("", 100), Err("empty logit_bias or invalid vocabulary".into()));
+        assert_eq!(check_word_bias("1:-4", 0), Err("empty logit_bias or invalid vocabulary".into()));
+        assert_eq!(check_word_bias("abc:-4", 100), Err("invalid logit_bias token id".into()));
+        assert_eq!(check_word_bias("50821-4", 100), Err("logit_bias id outside the vocabulary, repeated, or missing ':'".into()));
+        assert_eq!(check_word_bias("999999:-4", 100), Err("logit_bias id outside the vocabulary, repeated, or missing ':'".into()));
+        assert_eq!(check_word_bias("5:-4,5:-2", 100), Err("logit_bias id outside the vocabulary, repeated, or missing ':'".into()));
+        assert_eq!(check_word_bias("5:-101", 100), Err("invalid logit_bias value (expected -100..100)".into()));
+        assert_eq!(check_word_bias("5:101", 100), Err("invalid logit_bias value (expected -100..100)".into()));
+        assert_eq!(check_word_bias("5:x", 100), Err("invalid logit_bias value (expected -100..100)".into()));
+        assert_eq!(check_word_bias("5:-4 ", 100), Err("invalid logit_bias value (expected -100..100)".into()));
+        // -100 on every entry of a two-entry vocabulary bans the whole vocabulary.
+        assert_eq!(check_word_bias("0:-100,1:-100", 2), Err("logit_bias bans the entire vocabulary".into()));
+        // One -100 among others is a ban of that token only, not the vocabulary.
+        assert!(check_word_bias("0:-100,1:-4", 2).is_ok());
+        // The bounds -100 and 100 themselves are values, not errors.
+        assert!(check_word_bias("0:-100,1:100", 3).is_ok());
+    }
+
+    // --word-bias on the request line: a thinking request's BGEN carries the
+    // logit_bias key, an effort-off request's does not, and with the option off
+    // the line is the one built before — removing the bias key from the
+    // with-bias line leaves it byte for byte equal to the plain one.
+    #[test]
+    fn bgen_word_bias_thinking_only() {
+        let list = "50821:-4,32645:-4";
+        let mut cfg = ORACLE_SERVER.clone();
+        cfg.word_bias = Some(list.to_string());
+        let thinking = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let effort_off = json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "off"});
+        let with = String::from_utf8(bgen_cmd(&thinking, &cfg, 3)).unwrap();
+        let off = String::from_utf8(bgen_cmd(&effort_off, &cfg, 3)).unwrap();
+        assert!(with.contains(&format!(" logit_bias={list}")), "{with}");
+        assert!(!off.contains("logit_bias"), "{off}");
+        // With the option off the line carries no bias, and the bias is the only
+        // difference the option makes.
+        let plain = String::from_utf8(bgen_cmd(&thinking, &ORACLE_SERVER, 3)).unwrap();
+        assert!(!plain.contains("logit_bias"), "{plain}");
+        assert_eq!(with.replace(&format!(" logit_bias={list}"), ""), plain);
+    }
+
+    // The same on the solo GENT line (the path engine-wire's gent builds).
+    #[test]
+    fn gent_word_bias_thinking_only() {
+        let list = "50821:-4";
+        let mut cfg = ORACLE_SERVER.clone();
+        cfg.word_bias = Some(list.to_string());
+        let thinking = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let with = String::from_utf8(gent(&thinking, &cfg)).unwrap();
+        let plain = String::from_utf8(gent(&thinking, &ORACLE_SERVER)).unwrap();
+        assert!(with.contains(&format!(" logit_bias={list}")), "{with}");
+        assert!(!plain.contains("logit_bias"), "{plain}");
+        let (with_line, with_body) = with.split_once('\n').unwrap();
+        let (plain_line, plain_body) = plain.split_once('\n').unwrap();
+        assert_eq!(with_body, plain_body);
+        assert_eq!(with_line.replace(&format!(" logit_bias={list}"), ""), plain_line);
     }
 }

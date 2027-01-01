@@ -64,6 +64,9 @@ struct Config {
     api_key_file: String,
     model_name: String,
     think_stop: bool,
+    /// `--word-bias LIST` (`id:value,id:value`), the server-wide word penalty
+    /// carried as the request's `logit_bias` key. None: the option is off.
+    word_bias: Option<String>,
     engine_cmd: Vec<String>,
 }
 
@@ -258,7 +261,7 @@ fn main() {
     let (model_file, cards) = engine_model_fields(&config.engine_cmd);
     std::thread::Builder::new()
         .name("driver".to_string())
-        .spawn(move || driver_loop(config.engine_cmd, config.think_stop, job_rx, ready_tx, dead_tx))
+        .spawn(move || driver_loop(config.engine_cmd, config.think_stop, config.word_bias, job_rx, ready_tx, dead_tx))
         .expect("cannot spawn the driver thread");
     let driver = match ready_rx.recv() {
         Ok(Ok(driver)) => driver,
@@ -337,6 +340,7 @@ fn error_chunk(text: &str) -> Vec<u8> {
 fn driver_loop(
     engine_cmd: Vec<String>,
     think_stop: bool,
+    word_bias: Option<String>,
     job_rx: mpsc::Receiver<Job>,
     ready: mpsc::Sender<io::Result<Driver>>,
     dead: tokio::sync::watch::Sender<bool>,
@@ -348,6 +352,27 @@ fn driver_loop(
             return;
         }
     };
+    // --word-bias: check the list against the engine's vocabulary (Basalt's
+    // logit_bias rules) and log the words and their values, or that it is off,
+    // before the listener goes up. A bad list ends the startup.
+    match word_bias.as_deref() {
+        Some(list) => match driver.set_word_bias(list) {
+            Ok(pairs) => {
+                let mut values: Vec<&str> = Vec::new();
+                for (_, value) in &pairs {
+                    if !values.iter().any(|v| *v == value.as_str()) {
+                        values.push(value);
+                    }
+                }
+                eprintln!("engine-server: word-bias: {} words, values {}", pairs.len(), values.join(","));
+            }
+            Err(e) => {
+                let _ = ready.send(Err(e));
+                return;
+            }
+        },
+        None => eprintln!("engine-server: word-bias off"),
+    }
     // tools/think_trial.py looks for "think-stop on" in the server's logs.
     eprintln!("engine-server: think-stop {}", match (think_stop, driver.set_think_stop(think_stop)) {
         (true, true) => "on",
@@ -639,7 +664,7 @@ fn json_response(status: StatusCode, body: &str) -> Response<RespBody> {
 fn usage() -> ! {
     eprintln!(
         "usage: engine-server --listen HOST:PORT --api-key-file PATH \
-         --model-name NAME [--think-stop on|off] -- ENGINE_CMD [ENGINE_ARGS...]"
+         --model-name NAME [--think-stop on|off] [--word-bias LIST] -- ENGINE_CMD [ENGINE_ARGS...]"
     );
     exit(2);
 }
@@ -681,11 +706,12 @@ fn parse_args(args: &[String]) -> Config {
     let mut api_key_file: Option<String> = None;
     let mut model_name: Option<String> = None;
     let mut think_stop = true;
+    let mut word_bias: Option<String> = None;
     let mut engine_cmd: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--listen" | "--api-key-file" | "--model-name" | "--think-stop" => {
+            "--listen" | "--api-key-file" | "--model-name" | "--think-stop" | "--word-bias" => {
                 if i + 1 >= args.len() {
                     eprintln!("engine-server: {} needs a value", args[i]);
                     usage();
@@ -694,6 +720,7 @@ fn parse_args(args: &[String]) -> Config {
                 match args[i].as_str() {
                     "--listen" => listen = Some(value),
                     "--api-key-file" => api_key_file = Some(value),
+                    "--word-bias" => word_bias = Some(value),
                     "--think-stop" => {
                         think_stop = match value.as_str() {
                             "on" => true,
@@ -727,6 +754,7 @@ fn parse_args(args: &[String]) -> Config {
         api_key_file: api_key_file.unwrap_or_else(|| usage()),
         model_name: model_name.unwrap_or_else(|| usage()),
         think_stop,
+        word_bias,
         engine_cmd,
     }
 }
