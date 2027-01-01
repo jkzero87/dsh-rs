@@ -1811,12 +1811,16 @@ fn a_stdin_close_mid_ask_rejects_it_and_ends_the_server() {
 /// The warning field of the ask: a bash command that changes the NVIDIA
 /// driver carries `SystemChange::warning` in params. The command is text
 /// only — the undefined `$DRIVER_VAR` makes the judge defer (an ask goes
-/// out), and the test rejects it, so nothing ever runs.
+/// out), and the test rejects it, so nothing ever runs. The session's
+/// first driver-change call is stopped once (deny.system-change-first-try)
+/// without an ask on the wire, so the script burns that first try and the
+/// second call is the one that carries the warning.
 #[test]
 fn a_bash_command_that_changes_the_driver_carries_the_warning() {
     let dir = workspace("serve-approval-warning-driver");
     let mut server = spawn_server(
         vec![
+            bash_escalation_turn("call-driver-first", "apt install -y nvidia-driver-$DRIVER_VAR"),
             bash_escalation_turn("call-driver", "apt install -y nvidia-driver-$DRIVER_VAR"),
             text_turn("done"),
         ],
