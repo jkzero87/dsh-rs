@@ -143,6 +143,16 @@ fn judge_simple(text: &str) -> Option<SystemChange> {
             i += 1;
             continue;
         }
+        // A quoted word right after an assignment word is that variable's
+        // value, not the command.
+        if groups[i].quoted
+            && i > 0
+            && !groups[i - 1].quoted
+            && is_assignment(&groups[i - 1].words[0])
+        {
+            i += 1;
+            continue;
+        }
         let base = basename(&first);
         if WRAPPERS.contains(&base.as_str()) {
             i += 1;
@@ -152,6 +162,14 @@ fn judge_simple(text: &str) -> Option<SystemChange> {
                 if option_takes_value(&base, &opt) && !has_inline_value(&opt) && i < groups.len() {
                     i += 1;
                 }
+            }
+            // `timeout` takes a duration word after its options.
+            if base == "timeout"
+                && i < groups.len()
+                && !groups[i].quoted
+                && !groups[i].words[0].starts_with('-')
+            {
+                i += 1;
             }
             continue;
         }
@@ -523,6 +541,21 @@ mod tests {
         is_driver("run_as_root \"update the driver\" \"apt install -y nvidia-driver-620\"");
         is_driver("run_as_root 'kernel bump' 'apt upgrade'");
         is_driver("sudo apt install -y nvidia-driver-620");
+    }
+
+    #[test]
+    fn timeout_skips_its_duration() {
+        is_driver("timeout 600 apt install -y nvidia-driver-620");
+        is_driver("sudo timeout 600 apt install -y nvidia-driver-620");
+        is_driver("run_as_root 'update the driver' 'timeout 600 apt install -y nvidia-driver-620'");
+        is_none("timeout 600 cargo test");
+    }
+
+    #[test]
+    fn an_assignments_quoted_value_is_skipped() {
+        is_driver("DEBIAN_FRONTEND=\"noninteractive\" apt-get install -y nvidia-dkms-595-open");
+        is_driver("sudo DEBIAN_FRONTEND=\"noninteractive\" apt-get install -y nvidia-dkms-595-open");
+        is_driver("run_as_root 'noninteractive install' 'DEBIAN_FRONTEND=\"noninteractive\" apt-get install -y nvidia-dkms-595-open'");
     }
 
     #[test]
