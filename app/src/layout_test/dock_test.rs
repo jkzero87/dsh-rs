@@ -2523,6 +2523,9 @@ async fn the_controls_row_stays_one_row_with_long_names_at_the_narrowest_dock(
                 model: crate::title_status::ModelState::Up {
                     model: "verylongmodelnamewithoutdashes".to_string(),
                     engine: "Rust 0.12.0".to_string(),
+                    model_file: None,
+                    cards: None,
+                    context: None,
                 },
                 separate: false,
             });
@@ -2697,6 +2700,9 @@ async fn the_folder_label_keeps_its_text_width_at_the_limited_width(
                 model: crate::title_status::ModelState::Up {
                     model: "verylongmodelnamewithoutdashes".to_string(),
                     engine: "Rust 0.12.0".to_string(),
+                    model_file: None,
+                    cards: None,
+                    context: None,
                 },
                 separate: false,
             });
@@ -2808,6 +2814,9 @@ async fn a_window_resize_settles_the_row_to_the_new_width(
                 model: crate::title_status::ModelState::Up {
                     model: "shortmodel".to_string(),
                     engine: "Rust 0.12.0".to_string(),
+                    model_file: None,
+                    cards: None,
+                    context: None,
                 },
                 separate: false,
             });

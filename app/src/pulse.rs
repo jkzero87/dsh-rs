@@ -543,6 +543,9 @@ mod tests {
         let up = ModelState::Up {
             model: "m".to_string(),
             engine: "e".to_string(),
+            model_file: None,
+            cards: None,
+            context: None,
         };
         assert_eq!(
             lamp_state(Some(&a), Some(Duration::from_secs(1)), true, Some(&up), false, false),

@@ -73,6 +73,14 @@ struct State {
     /// The context size the engine reported at its start: `GET
     /// /v1/models` carries it as `context_length`.
     max_context: u32,
+    /// The file name of the engine's `--model` (no folder), read from the
+    /// engine command line: `/v1/models` carries it as `model_file`, left
+    /// out when the argument is missing.
+    model_file: Option<String>,
+    /// How many cards the engine's `--gpu` lists ("1" is 1 card, "1,0" is
+    /// 2), read from the engine command line: `/v1/models` carries it as
+    /// `cards`, left out when the argument is missing.
+    cards: Option<u32>,
     jobs: mpsc::Sender<Job>,
     /// E4c-2b: the driver handle, so a response body can cancel its own run
     /// when it drops. Cloning a Driver shares the engine process.
@@ -245,6 +253,9 @@ fn main() {
     // E4c-2b: the driver thread signals the engine's death here; the server
     // stops accepting, lets the connections in flight finish, and exits 3.
     let (dead_tx, dead_rx) = tokio::sync::watch::channel(false);
+    // The two fields /v1/models reads from the engine command line, before
+    // the command moves into the driver thread.
+    let (model_file, cards) = engine_model_fields(&config.engine_cmd);
     std::thread::Builder::new()
         .name("driver".to_string())
         .spawn(move || driver_loop(config.engine_cmd, config.think_stop, job_rx, ready_tx, dead_tx))
@@ -268,6 +279,8 @@ fn main() {
         key,
         model_name: config.model_name,
         max_context,
+        model_file,
+        cards,
         jobs: job_tx,
         driver,
         conns: Conns::new(),
@@ -472,11 +485,24 @@ async fn handle(
         return Ok(error_response(StatusCode::UNAUTHORIZED, "invalid bearer token"));
     }
     // E5h: GET /v1/models answers the key with the model list, carrying the
-    // context the engine reported at its start.
+    // context the engine reported at its start, the model file and the card
+    // count read from the engine command line (each left out when its
+    // argument is missing).
     if is_models {
+        let mut model = serde_json::json!({
+            "id": state.model_name.as_str(),
+            "object": "model",
+            "context_length": state.max_context,
+        });
+        if let Some(file) = &state.model_file {
+            model["model_file"] = serde_json::json!(file);
+        }
+        if let Some(cards) = state.cards {
+            model["cards"] = serde_json::json!(cards);
+        }
         let body = serde_json::json!({
             "object": "list",
-            "data": [{ "id": state.model_name.as_str(), "object": "model", "context_length": state.max_context }],
+            "data": [model],
         });
         return Ok(json_response(StatusCode::OK, &body.to_string()));
     }
@@ -616,6 +642,38 @@ fn usage() -> ! {
          --model-name NAME [--think-stop on|off] -- ENGINE_CMD [ENGINE_ARGS...]"
     );
     exit(2);
+}
+
+/// The two fields `GET /v1/models` reads from the engine command line: the
+/// file name of `--model` (no folder) and how many cards `--gpu` lists.
+/// `--gpu 1` is 1 card, `--gpu 1,0` is 2. A field is `None` when its
+/// argument is missing (or carries no value). The last `--model` / `--gpu`
+/// wins.
+fn engine_model_fields(cmd: &[String]) -> (Option<String>, Option<u32>) {
+    let mut model_file = None;
+    let mut cards = None;
+    let mut i = 0;
+    while i < cmd.len() {
+        match cmd[i].as_str() {
+            "--model" => {
+                model_file = cmd.get(i + 1).and_then(|value| {
+                    std::path::Path::new(value)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .or_else(|| Some(value.clone()))
+                });
+                i += 2;
+            }
+            "--gpu" => {
+                cards = cmd.get(i + 1).map(|value| {
+                    value.split(',').filter(|part| !part.trim().is_empty()).count() as u32
+                });
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    (model_file, cards)
 }
 
 fn parse_args(args: &[String]) -> Config {

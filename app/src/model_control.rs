@@ -286,6 +286,19 @@ pub fn short_model_name(name: &str) -> String {
     name.to_string()
 }
 
+/// The 2026-12-31 task: the short name the model control shows, made from
+/// the model file the engine serves (`model_file`): a file starting with
+/// "Swift-" is "Swift", one containing "uncensored" is "Libre", and
+/// anything else — or no file at all — keeps [`short_model_name`] of the
+/// model id.
+pub fn file_short_name(model_file: Option<&str>, model: &str) -> String {
+    match model_file {
+        Some(file) if file.starts_with("Swift-") => "Swift".to_string(),
+        Some(file) if file.contains("uncensored") => "Libre".to_string(),
+        _ => short_model_name(model),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,5 +458,29 @@ mod tests {
             err,
             "GPU 1: the engine on :8095 did not start; the one on GPU 0 (:8094) is still running"
         );
+    }
+
+    /// The 2026-12-31 task: the short names from the model file — "Swift-"
+    /// is "Swift", "uncensored" is "Libre", any other file and no field
+    /// keep the short name of the model id.
+    #[test]
+    fn file_short_name_reads_the_model_file() {
+        // A Swift- file: "Swift".
+        assert_eq!(
+            file_short_name(Some("Swift-35B-a3b.gguf"), "qwen4-35b-a3b-nvfp4"),
+            "Swift"
+        );
+        // An uncensored file: "Libre".
+        assert_eq!(
+            file_short_name(Some("mistral-uncensored-7b.gguf"), "qwen4-35b-a3b-nvfp4"),
+            "Libre"
+        );
+        // Any other file: the short name of the model id.
+        assert_eq!(
+            file_short_name(Some("qwen4-35b-a3b-nvfp4.gguf"), "qwen4-35b-a3b-nvfp4"),
+            "qwen4-35b"
+        );
+        // No field: the short name of the model id.
+        assert_eq!(file_short_name(None, "qwen4-35b-a3b-nvfp4"), "qwen4-35b");
     }
 }

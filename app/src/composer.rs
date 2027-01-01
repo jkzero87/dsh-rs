@@ -501,10 +501,16 @@ impl ChatView {
                     true,
                     None,
                 ),
-                Some(title_status::ModelState::Up { model, engine }) => (
+                Some(title_status::ModelState::Up {
+                    model,
+                    engine,
+                    model_file,
+                    cards,
+                    context,
+                }) => (
                     format!(
                         "{} · {}",
-                        model_control::short_model_name(model),
+                        model_control::file_short_name(model_file.as_deref(), model),
                         engine
                     ),
                     if model == MODEL {
@@ -513,7 +519,14 @@ impl ChatView {
                         theme::nn_amber()
                     },
                     true,
-                    Some(format!("{model}\n{engine}\n127.0.0.1:8094")),
+                    // The 2026-12-31 task: the tooltip carries the full
+                    // file name, the number of cards and the context.
+                    Some(model_tooltip(
+                        model_file.as_deref(),
+                        *cards,
+                        *context,
+                        model,
+                    )),
                 ),
             },
         };
@@ -1370,6 +1383,21 @@ impl ChatView {
         composer_card
     }
 
+}
+
+/// The 2026-12-31 task: the model control's tooltip when the model is up —
+/// the full file name the engine serves, the number of cards and the
+/// context. A missing field drops its line; with no file the model id
+/// stands in its place.
+fn model_tooltip(file: Option<&str>, cards: Option<u32>, context: Option<u64>, model: &str) -> String {
+    let mut lines = vec![file.unwrap_or(model).to_string()];
+    if let Some(cards) = cards {
+        lines.push(format!("{cards} card{}", if cards == 1 { "" } else { "s" }));
+    }
+    if let Some(context) = context {
+        lines.push(format!("{context} context"));
+    }
+    lines.join("\n")
 }
 
 /// The model control's state dot, shared by the dropdown and the plain

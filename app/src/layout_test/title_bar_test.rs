@@ -49,6 +49,9 @@ async fn title_bar_cells_fit_the_window(cx: &mut TestAppContext) {
                     model: crate::title_status::ModelState::Up {
                         model: "qwen4-35b-a3b-nvfp4".into(),
                         engine: "Rust engine".into(),
+                        model_file: None,
+                        cards: None,
+                        context: None,
                     },
                     separate: false,
                 });
@@ -393,6 +396,9 @@ async fn end_sign_centres_and_time_sits_at_the_right_edge(cx: &mut TestAppContex
                 model: crate::title_status::ModelState::Up {
                     model: "qwen4-35b-a3b-nvfp4".into(),
                     engine: "Rust engine".into(),
+                    model_file: None,
+                    cards: None,
+                    context: None,
                 },
                 separate: false,
             });
@@ -525,6 +531,9 @@ async fn the_end_sign_shrinks_in_a_narrow_window(cx: &mut TestAppContext) {
                 model: crate::title_status::ModelState::Up {
                     model: "qwen4-35b-a3b-nvfp4".into(),
                     engine: "Rust engine".into(),
+                    model_file: None,
+                    cards: None,
+                    context: None,
                 },
                 separate: false,
             });
@@ -647,6 +656,9 @@ async fn the_steps_group_centres_and_keeps_clear_of_the_time(cx: &mut TestAppCon
                 model: crate::title_status::ModelState::Up {
                     model: "qwen4-35b-a3b-nvfp4".into(),
                     engine: "Rust engine".into(),
+                    model_file: None,
+                    cards: None,
+                    context: None,
                 },
                 separate: false,
             });

@@ -704,12 +704,18 @@ async fn the_model_control_says_which_action_failed(cx: &mut TestAppContext) {
                 state: crate::title_status::ModelState::Up {
                     model: "qwen4-35b-a3b-nvfp4".into(),
                     engine: "Rust engine".into(),
+                    model_file: None,
+                    cards: None,
+                    context: None,
                 },
             });
             if let Some(status) = &mut v.title_status {
                 status.model = crate::title_status::ModelState::Up {
                     model: "qwen4-35b-a3b-nvfp4".into(),
                     engine: "Rust engine".into(),
+                    model_file: None,
+                    cards: None,
+                    context: None,
                 };
             }
         })

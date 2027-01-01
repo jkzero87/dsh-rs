@@ -70,6 +70,9 @@ fn model_up_status() -> crate::title_status::TitleStatus {
         model: crate::title_status::ModelState::Up {
             model: "qwen4-35b".into(),
             engine: "Rust engine".into(),
+            model_file: None,
+            cards: None,
+            context: None,
         },
         separate: false,
     }

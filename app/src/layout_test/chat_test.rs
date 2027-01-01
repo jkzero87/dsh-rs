@@ -430,6 +430,9 @@ async fn the_ignition_sweep_starts_on_not_up_to_up(cx: &mut TestAppContext) {
     let up = || crate::title_status::ModelState::Up {
         model: "qwen4-35b-a3b-nvfp4".into(),
         engine: "Rust engine".into(),
+        model_file: None,
+        cards: None,
+        context: None,
     };
 
     // The first read since the window opened sets the baseline: the

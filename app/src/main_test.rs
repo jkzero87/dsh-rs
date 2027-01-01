@@ -679,6 +679,9 @@ fn action_under_way_holds_only_starting_and_stopping() {
         state: ModelState::Up {
             model: "qwen4-35b-a3b-nvfp4".into(),
             engine: "Rust engine".into(),
+            model_file: None,
+            cards: None,
+            context: None,
         },
     })));
 }
@@ -692,6 +695,9 @@ fn failed_is_out_of_date_only_when_the_state_moved() {
     let up = ModelState::Up {
         model: "qwen4-35b-a3b-nvfp4".into(),
         engine: "Rust engine".into(),
+        model_file: None,
+        cards: None,
+        context: None,
     };
     let failed = |state: ModelState| {
         Some(ModelAction::Failed {
@@ -720,6 +726,9 @@ fn failed_is_out_of_date_only_when_the_state_moved() {
         &ModelState::Up {
             model: "llama-3-8b".into(),
             engine: "Basalt".into(),
+            model_file: None,
+            cards: None,
+            context: None,
         }
     ));
 }
@@ -734,6 +743,9 @@ fn agents_number_follows_what_is_mounted() {
     let up = ModelState::Up {
         model: "qwen4-35b-a3b-nvfp4".into(),
         engine: "Rust engine".into(),
+        model_file: None,
+        cards: None,
+        context: None,
     };
     // Both cards answer: 2, from any last number.
     assert_eq!(agents_number(&up, true, 1), 2);

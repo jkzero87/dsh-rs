@@ -23,11 +23,22 @@ pub struct GpuCard {
 /// be made ([`ModelState::Off`]), the server answered with something that
 /// is not a model list ([`ModelState::NotAnswering`]), or it is up with a
 /// model and the engine that serves it ([`ModelState::Up`]).
+///
+/// The 2026-12-31 task: `Up` also carries what the model list reports
+/// beside the id — `model_file` (the engine's model file name), `cards`
+/// (how many cards the engine lists) and `context` (the context length) —
+/// each `None` when the server left it out.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ModelState {
     Off,
     NotAnswering,
-    Up { model: String, engine: String },
+    Up {
+        model: String,
+        engine: String,
+        model_file: Option<String>,
+        cards: Option<u32>,
+        context: Option<u64>,
+    },
 }
 
 /// What the title bar reads for one refresh: the git text of the folder on
@@ -314,7 +325,10 @@ fn dechunk(body: &str) -> String {
 /// - else [`ModelState::Up`] with `model` from `data[0].id` and `engine`
 ///   from `data[0].owned_by`: `"basalt"` is "Basalt", `"llamacpp"` is
 ///   "llama.cpp", missing is "Rust engine" (our engine-server sends no
-///   owned_by), anything else is shown as it is.
+///   owned_by), anything else is shown as it is. The 2026-12-31 task:
+///   `model_file` from `data[0].model_file`, `cards` from `data[0].cards`
+///   and `context` from `data[0].context_length`, each `None` when the
+///   field is missing or not of its type.
 ///
 /// The JSON comes from the first '{' to the last '}' of the body, so a
 /// chunked body also works: the body is decoded from its chunk framing
@@ -370,9 +384,23 @@ pub fn parse_models(reply: &str) -> ModelState {
             None => "Rust engine".to_string(),
             Some(other) => other.to_string(),
         };
+    let model_file = first
+        .and_then(|first| first.get("model_file"))
+        .and_then(|file| file.as_str())
+        .map(str::to_string);
+    let cards = first
+        .and_then(|first| first.get("cards"))
+        .and_then(|cards| cards.as_u64())
+        .and_then(|cards| u32::try_from(cards).ok());
+    let context = first
+        .and_then(|first| first.get("context_length"))
+        .and_then(|context| context.as_u64());
     ModelState::Up {
         model: model.to_string(),
         engine,
+        model_file,
+        cards,
+        context,
     }
 }
 
@@ -441,6 +469,9 @@ mod tests {
             ModelState::Up {
                 model: "qwen4-35b-a3b-nvfp4".into(),
                 engine: "Rust engine".into(),
+                model_file: None,
+                cards: None,
+                context: None,
             }
         );
         // Basalt: 200 with owned_by "basalt".
@@ -453,6 +484,9 @@ mod tests {
             ModelState::Up {
                 model: "llama-3-8b".into(),
                 engine: "Basalt".into(),
+                model_file: None,
+                cards: None,
+                context: None,
             }
         );
         // A 401: the key is wrong or missing.
@@ -483,6 +517,30 @@ mod tests {
             ModelState::Up {
                 model: "qwen4-35b".into(),
                 engine: "llama.cpp".into(),
+                model_file: None,
+                cards: None,
+                context: None,
+            }
+        );
+    }
+
+    /// The 2026-12-31 task: the parse reads the two fields the engine
+    /// command line feeds — `model_file` and `cards` — and the context
+    /// length, and leaves them None when the reply carries none.
+    #[test]
+    fn parse_models_reads_the_model_file_cards_and_context() {
+        let reply = "HTTP/1.1 200 OK\r\n\
+                     content-type: application/json\r\n\
+                     \r\n\
+                     {\"object\":\"list\",\"data\":[{\"id\":\"qwen4-35b-a3b-nvfp4\",\"object\":\"model\",\"context_length\":131072,\"model_file\":\"Swift-35B.gguf\",\"cards\":2}]}";
+        assert_eq!(
+            parse_models(reply),
+            ModelState::Up {
+                model: "qwen4-35b-a3b-nvfp4".into(),
+                engine: "Rust engine".into(),
+                model_file: Some("Swift-35B.gguf".into()),
+                cards: Some(2),
+                context: Some(131072),
             }
         );
     }
