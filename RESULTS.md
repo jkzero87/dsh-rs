@@ -5022,3 +5022,12 @@ Second run of each test after `touch` of the changed file, built once first; the
 | root, `cargo test --offline -p dsh-guard driver` | 0.3 s | 20.5 s |
 
 AGENTS.md now uses the form without `--release` in both places.
+
+## Two agents against one joined model, 2027-01-01
+
+- Writing speed in real work: agent A on the desktop card 179 tok/s, agent B on the free card 206 tok/s, 386 tok/s when both write. One Swift over both cards: 291 tok/s, in the first 32 replies of the night before, with contexts up to about 68,000 tokens.
+- With those speeds, two agents equal the joined model when both write about 51% of the writing time. This is a calculation, not a race between the two modes, and it leaves out reading, tools and planning.
+- Run of 13:53, the model menu: 5 pieces, 18.9 minutes, 0 fixes; A worked 13.2 minutes and B 8.4. The first build of the fast test profile in the copy of A took 4 min 26 s of it; it happens once per copy.
+- Run of 14:28: 2 pieces, 4.4 minutes, 1 fix.
+- Changing the model from the menu, one engine on each card: Swift was ready on both in 62 s.
+- Memory with two engines: each keeps 15.03 GiB of pinned RAM; the lowest free RAM of the 12:50 to 14:44 run was 5,016 MiB, and the guard stops an engine below 3,072.

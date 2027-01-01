@@ -188,7 +188,7 @@ Next, in this order:
 2. NEEDS as a state: an agent asks the other for something while both work, with rules so that they never wait for each other. It waits until a run shows it is needed.
 3. The engine gives memory back while it is idle: Basalt shrinks its expert cache only when a request needs room (graph_room and kv_back in kv.cpp), so an idle engine never looks; a new call from the Rust loop must do it. Built: E5_IDLE_VRAM_MIB is the low mark, checked between commands through the new vram_keep call; built and waits for its first real use.
 
-How to cut a request: one concern per piece, 1 to 2 minutes; two modules of the same size; the exact code and shapes in the card; FILES also names the tests that use what changes.
+How to cut a request: one concern per piece, 1 to 2 minutes; two modules of the same size; the exact code and shapes in the card; FILES also names the tests that use what changes. When everything waits for one first piece, use one agent or make that piece very small.
 
 Ideas behind it: kits as in factories, release work only when it is ready as in construction, coordination through the shared work as in ants, one owner per block as in railway signals, a minimum grain size as in work stealing.
 
