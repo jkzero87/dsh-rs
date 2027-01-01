@@ -1134,16 +1134,15 @@ fn a_missing_part_goes_back_to_the_planner_and_the_corrected_plan_runs() {
     assert!(commits(&t.repo()) > 1, "the run did not commit");
 }
 
-/// "a divided plan whose first task reads a name that does not exist goes
-/// back to the planner and the corrected plan runs." The fake answers the
-/// first planner reply with the divided form of two tasks, a.txt and
-/// b.txt, whose first task carries "READ: nope.rs#nothing", a name the
-/// repo does not have: [`dsh_pair::direct::cut`] errs on it, the fault
-/// goes back in the same loop — it never counts as an answer without a
-/// plan — and the run uses the second reply, the same form without the
-/// READ line. The planner is asked twice.
+/// "a divided plan whose first task reads a name that does not exist runs
+/// with that READ skipped." The fake answers the first planner reply with
+/// the divided form of two tasks, a.txt and b.txt, whose first task carries
+/// "READ: nope.rs#nothing", a name the repo does not have:
+/// [`dsh_pair::direct::cut`] skips it with one line on stderr, "dsh-pair:
+/// TASK 1: READ skipped: <reason>", and the run uses that same first
+/// reply. The planner is asked once.
 #[test]
-fn a_divided_plan_with_a_missing_read_goes_back_to_the_planner_and_the_corrected_plan_runs() {
+fn a_divided_plan_with_a_missing_read_runs_with_the_read_skipped() {
     let t = Temp::new("cut-fault");
     let first = "TASK 1: one\nFILES: a.txt\nREAD: nope.rs#nothing\nWrite a.txt.\n\nTASK 2: two\nFILES: b.txt\nWrite b.txt.";
     let second = "TASK 1: one\nFILES: a.txt\nWrite a.txt.\n\nTASK 2: two\nFILES: b.txt\nWrite b.txt.";
@@ -1170,14 +1169,18 @@ fn a_divided_plan_with_a_missing_read_goes_back_to_the_planner_and_the_corrected
     .unwrap();
     assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
 
-    // The planner was asked twice: the divided plan with the missing read
-    // went back, the corrected form came back.
+    // The planner was asked once: the divided plan with the missing read
+    // ran as it came, the READ skipped with a line on stderr.
     assert_eq!(
         planner_replies(&lines),
-        2,
-        "the planner was not asked twice: {lines:?}"
+        1,
+        "the planner was not asked once: {lines:?}"
     );
-    // The run used the corrected plan, with its two titles.
+    assert!(
+        stderr.contains("dsh-pair: TASK 1: READ skipped:"),
+        "no READ skipped line on stderr: {stderr}"
+    );
+    // The run used the first plan, with its two titles.
     let plans = of_kind(&lines, "plan");
     assert_eq!(plans.len(), 1, "not one plan line: {lines:?}");
     let tasks = plans[0]["plan"]["tasks"]
