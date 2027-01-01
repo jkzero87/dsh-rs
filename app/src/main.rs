@@ -104,6 +104,9 @@ mod close;
 // The 2026-12-31 task: the notice lines over the text box — the model
 // change and the waiting build — with an x to hide each.
 mod notices;
+// The 2026-12-31 task: the build watch — the window's executable and the
+// dsh-rs binary it starts, looked at every 30 seconds for a new build.
+mod build_watch;
 // Settings task part 1 (Juan 2026-12-24): the new-session defaults, the look
 // preferences, and the settings panel over the chat column.
 mod settings;
@@ -889,6 +892,11 @@ struct ChatView {
     /// box; `None` until a new build waits. The build watch loop writes
     /// it, the `x` hides it.
     build_notice: Option<notices::NoticeLine>,
+    /// The 2026-12-31 task: the build watch — the window's own executable
+    /// and the dsh-rs binary it starts, with their states at the window's
+    /// opening. [`ChatView::start_build_watch`] is the only reader of the
+    /// looks; `main` sets the baseline when the window opens.
+    build_watch: build_watch::BuildWatch,
     /// The two-agent switch's number (Juan 2026-12-29): the window's — the
     /// cards are shared, so every session, new or loaded, uses it. It
     /// follows what is mounted (2 when :8095 answers too, else 1) and the
@@ -1140,6 +1148,7 @@ impl ChatView {
             model_watch: title_status::ModelChangeWatch::default(),
             model_notice: None,
             build_notice: None,
+            build_watch: build_watch::BuildWatch::none(),
             // The two-agent switch: the window opens on 1 until the first
             // title status read says what is mounted.
             agents: 1,
@@ -2977,6 +2986,14 @@ fn main() {
                 title: Some(folder.into()),
                 ..TitleBar::title_bar_options()
             });
+            // The 2026-12-31 task: the build watch's baseline — this
+            // executable and the dsh-rs binary it starts, as they are at
+            // the window's opening. The server path is cloned here; the
+            // closure below moves the original.
+            let build_baseline = build_watch::BuildWatch::baseline(
+                std::env::current_exe().unwrap_or_default(),
+                std::path::PathBuf::from(server_path.as_str()),
+            );
             gpui_kit::open_window(
                 options,
                 cx,
@@ -3002,6 +3019,10 @@ fn main() {
                         // file's time against the start.
                         view.engine_path = Some(server_path.into());
                         view.engine_started = Some(engine_started);
+                        // The 2026-12-31 task: the build watch's baseline —
+                        // the window's executable and the dsh-rs binary it
+                        // starts, as they are at the opening.
+                        view.build_watch = build_baseline;
                         // Piece 10 step 6: `--effort` sets the new-session
                         // effort (the first session included); without it
                         // new sessions start at DEFAULT_NEW_SESSION_EFFORT.
@@ -3021,6 +3042,10 @@ fn main() {
                         // here — never in `ChatView::new`, so the layout
                         // tests do not spawn them.
                         view.start_title_status(cx);
+                        // The 2026-12-31 task: the build watch's loop — the
+                        // same rule: never in `ChatView::new`, so the layout
+                        // tests do not spawn it.
+                        view.start_build_watch(cx);
                         view
                     });
                     // The 2026-12-26 task: the window's root — the chat

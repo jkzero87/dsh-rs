@@ -66,9 +66,10 @@ impl ChatView {
         Some(div().flex().flex_col().children(rows).into_any_element())
     }
 
-    /// One notice line: the muted text at the left and the `x` at the
-    /// right. The `x` is a plain div with a click — it hides the line and
-    /// never takes the focus.
+    /// One notice line: the muted text at the left, the "Close Rustia"
+    /// button when this is the build line, and the `x` at the right. The
+    /// `x` is a plain div with a click — it hides the line and never takes
+    /// the focus.
     fn notice_row(
         &self,
         kind: &'static str,
@@ -81,7 +82,7 @@ impl ChatView {
         let probe_text = line.text.clone();
         let weak_x = weak.clone();
         let text = line.text.clone();
-        div()
+        let mut row = div()
             .id(format!("notice-line-{kind}"))
             .flex()
             .flex_row()
@@ -96,19 +97,35 @@ impl ChatView {
                     .borrow_mut()
                     .insert(kind.to_string(), probe_text.clone());
             })
-            .child(div().flex_1().child(text))
-            .child(
-                div()
-                    .id(format!("notice-x-{kind}"))
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                        if let Some(view) = weak_x.upgrade() {
-                            view.update(cx, |view, cx| view.hide_notice(kind, cx));
+            .child(div().flex_1().child(text));
+        // The build line carries the "Close Rustia" button: it calls
+        // `request_close`, the one close function, which closes at once or
+        // raises the close card.
+        if kind == "build-notice" {
+            let weak_btn = weak.clone();
+            row = row.child(
+                Button::new("close-rustia")
+                    .label("Close Rustia")
+                    .secondary()
+                    .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                        if let Some(view) = weak_btn.upgrade() {
+                            view.update(cx, |view, cx| view.request_close(window, cx));
                         }
-                    })
-                    .child("x"),
-            )
-            .into_any_element()
+                    }),
+            );
+        }
+        row.child(
+            div()
+                .id(format!("notice-x-{kind}"))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    if let Some(view) = weak_x.upgrade() {
+                        view.update(cx, |view, cx| view.hide_notice(kind, cx));
+                    }
+                })
+                .child("x"),
+        )
+        .into_any_element()
     }
 }
