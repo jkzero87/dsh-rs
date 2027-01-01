@@ -876,9 +876,10 @@ pub fn build_final_text(
             .collect();
         format!("tasks done: {}", list.join("; "))
     };
-    // The verdict of each check comes from the run, not from the stop:
-    // passed or failed only for the checks that ran in some join, and one
-    // that never ran in any join is not needed.
+    // The verdict of each check comes from the run, not from the stop: the
+    // state of its last run in a join — passed or failed — and one that
+    // never ran in any join is not needed. A check that passed at the end
+    // after failing before says "passed (failed N times before)".
     let checks = if checks.is_empty() {
         "checks: none".to_string()
     } else {
@@ -887,9 +888,14 @@ pub fn build_final_text(
             .zip(summary.checks.iter())
             .map(|(check, end)| {
                 let word = match end {
-                    crate::pair::CheckEnd::Passed => "passed",
-                    crate::pair::CheckEnd::Failed => "failed",
-                    crate::pair::CheckEnd::NotNeeded => "not needed",
+                    crate::pair::CheckEnd::Passed => "passed".to_string(),
+                    crate::pair::CheckEnd::Failed => "failed".to_string(),
+                    crate::pair::CheckEnd::NotNeeded => "not needed".to_string(),
+                    crate::pair::CheckEnd::PassedAfterFail(before) => format!(
+                        "passed (failed {} time{} before)",
+                        before,
+                        if *before == 1 { "" } else { "s" }
+                    ),
                 };
                 format!("{} — {word}", check.run)
             })

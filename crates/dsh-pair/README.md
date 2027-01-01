@@ -249,10 +249,11 @@ waiting minutes, measured from the first step's start to the last join's end.
 After it, one line per piece, the longest first: `- 15m 27s A: <title>`, or
 `- not started: <title>` for a task that never started.
 
-The `checks:` line of the final text gives each check the verdict of the
-run: `passed` or `failed` only for the checks that ran in some join, and
-`not needed` for a check that never ran — one whose paths no change
-needed.
+The `checks:` line of the final text gives each check the state of its last
+run in a join: `passed` or `failed`, and `not needed` for a check that
+never ran — one whose paths no change needed. A check that passed at the
+end after failing before says `passed (failed N times before)`, with its
+count; the checks keep the order the run got them.
 
 In a two-agent run the original repo is protected. Every prompt of a copy
 step of go and run — write, review, fix and the review rewrite — goes

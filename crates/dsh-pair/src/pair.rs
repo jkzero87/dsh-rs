@@ -135,8 +135,9 @@ pub struct Summary {
     /// for a task that never started.
     pub pieces: Vec<Option<PieceTime>>,
     /// What each check of the run ended with, in the order pair::run got
-    /// them: a check that never ran in any join, one that ran and never
-    /// failed, and one that failed in a join.
+    /// them: the state of its last run in a join — passed or failed — or,
+    /// when no join ever ran it, not needed. A check that passed at the
+    /// end after failing before carries its count of failures.
     pub checks: Vec<CheckEnd>,
     /// The id and title of each piece that ends Stuck, in board order.
     pub set_aside: Vec<(usize, String)>,
@@ -144,16 +145,19 @@ pub struct Summary {
     pub stopped: Option<String>,
 }
 
-/// What one check of a run ended with: it never ran in any join — a check
-/// with paths the change never needed — it ran and never failed, or it ran
-/// and failed in a join.
+/// What one check of a run ended with: the state of its last run in a
+/// join — it passed or it failed — or, when no join ever ran it — a check
+/// with paths the change never needed — it is not needed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckEnd {
     /// It never ran in any join.
     NotNeeded,
-    /// It ran in at least one join and never failed.
+    /// Its last run passed and it never failed.
     Passed,
-    /// It failed in at least one join.
+    /// Its last run passed and it failed before: the count of its failures
+    /// before that run.
+    PassedAfterFail(usize),
+    /// Its last run failed.
     Failed,
 }
 
@@ -207,9 +211,11 @@ struct Shared {
     reviews: usize,
     fixes: usize,
     /// Per check, in the order pair::run got them: how many joins ran it,
-    /// and how many of those runs it failed.
+    /// how many of those runs it failed, and the result of its last run —
+    /// None when no join ran it.
     check_runs: Vec<usize>,
     check_fails: Vec<usize>,
+    check_last: Vec<Option<bool>>,
 }
 
 impl Shared {
@@ -232,6 +238,7 @@ impl Shared {
             fixes: 0,
             check_runs: vec![0; checks],
             check_fails: vec![0; checks],
+            check_last: vec![None; checks],
         }
     }
 
@@ -473,22 +480,20 @@ pub fn run(
         reviews,
         fixes,
         stop,
-        check_runs,
         check_fails,
+        check_last,
         ..
     } = lock.into_inner().expect("no thread is left to hold the lock");
-    // What each check ended with: it failed in a join when it failed once;
-    // it passed when it ran in some join and never failed; otherwise it
-    // never ran in any join.
-    let checks = (0..check_runs.len())
-        .map(|i| {
-            if check_fails[i] > 0 {
-                CheckEnd::Failed
-            } else if check_runs[i] > 0 {
-                CheckEnd::Passed
-            } else {
-                CheckEnd::NotNeeded
-            }
+    // What each check ended with: the state of its last run in a join —
+    // passed or failed; a check that never ran in any join is not needed.
+    // A check that passed at the end after failing before carries its
+    // count of failures: they all ran before its last run, which passed.
+    let checks = (0..check_last.len())
+        .map(|i| match check_last[i] {
+            None => CheckEnd::NotNeeded,
+            Some(false) => CheckEnd::Failed,
+            Some(true) if check_fails[i] > 0 => CheckEnd::PassedAfterFail(check_fails[i]),
+            Some(true) => CheckEnd::Passed,
         })
         .collect();
     // The pieces that end Stuck, in board order.
@@ -1222,12 +1227,13 @@ fn join_thread<E>(
 ) where
     E: Fn(&Event) + Sync,
 {
-    // The report of each check that runs in a join: how many joins ran it
-    // and how many of those runs it failed. The lock is free while the join
-    // runs, so the closure takes it.
+    // The report of each check that runs in a join: how many joins ran it,
+    // how many of those runs it failed, and the result of its last run.
+    // The lock is free while the join runs, so the closure takes it.
     let report = |index: usize, passed: bool| {
         let mut st = lock.lock().unwrap();
         st.check_runs[index] += 1;
+        st.check_last[index] = Some(passed);
         if !passed {
             st.check_fails[index] += 1;
         }

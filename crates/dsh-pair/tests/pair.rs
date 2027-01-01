@@ -3,7 +3,7 @@
 //! fault, a check that fails once, and a worker that fails twice.
 
 use dsh_pair::hands::{Check, Hands};
-use dsh_pair::pair::{Event, Summary, What, Worker, run};
+use dsh_pair::pair::{CheckEnd, Event, Summary, What, Worker, run};
 use dsh_pair::{Agent, Board, State, Task};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -355,6 +355,143 @@ fn a_check_that_fails_once_gives_its_tail_to_the_fix_then_it_joins() {
     .parse::<usize>()
     .unwrap();
     assert_eq!(count, 2, "main took {count} commits");
+}
+
+/// The state of a check is the one of its last run in a join: this check
+/// fails once and the fix makes it pass, so it ends passed with its count
+/// of failures.
+#[test]
+fn a_check_that_fails_once_then_passes_ends_passed_with_its_count() {
+    let t = Temp::new("check-ends-passed");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    let script = Script::new(1);
+    let (_saw, on_event) = events();
+    // The check fails the first time it runs and passes the second: a
+    // counter file outside the join copy, which the join cleans each time.
+    let counter = t.root.join("counter");
+    let check = Check {
+        dir: ".".into(),
+        args: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "if [ -f {} ]; then echo check passed; exit 0; \
+                 else touch {}; echo 'check failed on purpose' >&2; exit 1; fi",
+                counter.display(),
+                counter.display()
+            ),
+        ],
+        paths: vec![],
+    };
+    let summary = run(
+        &hands,
+        board,
+        &script,
+        std::slice::from_ref(&check),
+        Duration::from_secs(60),
+        on_event,
+    )
+    .unwrap();
+    assert_eq!(summary.board.state(0), State::Joined);
+    assert_eq!(
+        summary.checks,
+        vec![CheckEnd::PassedAfterFail(1)],
+        "checks: {:?}",
+        summary.checks
+    );
+}
+
+/// A check that fails in its last run ends failed, whatever it did before.
+#[test]
+fn a_check_that_fails_in_its_last_run_ends_failed() {
+    let t = Temp::new("check-ends-failed");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    let script = Script::new(1);
+    let (_saw, on_event) = events();
+    // The check fails every time it runs: the join goes Red, the fix takes
+    // the failure, and the second join — its last run — fails again, so the
+    // task ends Stuck and the check ends failed.
+    let check = Check {
+        dir: ".".into(),
+        args: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo 'check failed on purpose' >&2; exit 1".into(),
+        ],
+        paths: vec![],
+    };
+    let summary = run(
+        &hands,
+        board,
+        &script,
+        std::slice::from_ref(&check),
+        Duration::from_secs(60),
+        on_event,
+    )
+    .unwrap();
+    assert_eq!(summary.board.state(0), State::Stuck);
+    assert_eq!(
+        summary.checks,
+        vec![CheckEnd::Failed],
+        "checks: {:?}",
+        summary.checks
+    );
+}
+
+/// The final text says a check that passed at the end after failing before
+/// "passed (failed N times before)", with its count; the order of the
+/// checks stays.
+#[test]
+fn the_final_text_says_passed_with_the_count_of_before_failures() {
+    let plan = dsh_pair::plan::Plan::parse(
+        r#"{"goal": "ship", "tasks": [{"title": "one", "request": "r", "files": ["a.txt"], "minutes": 1, "review": false}]}"#,
+    )
+    .unwrap();
+    let summary = Summary {
+        board: Board::new(),
+        joins: 0,
+        reviews: 0,
+        fixes: 0,
+        times: [None, None],
+        pieces: vec![],
+        checks: vec![
+            CheckEnd::PassedAfterFail(1),
+            CheckEnd::PassedAfterFail(2),
+            CheckEnd::Failed,
+        ],
+        set_aside: vec![],
+        stopped: None,
+    };
+    let checks = vec![
+        dsh_pair::defaults::FileCheck {
+            run: "one".to_string(),
+            paths: vec![],
+        },
+        dsh_pair::defaults::FileCheck {
+            run: "two".to_string(),
+            paths: vec![],
+        },
+        dsh_pair::defaults::FileCheck {
+            run: "three".to_string(),
+            paths: vec![],
+        },
+    ];
+    let text =
+        dsh_pair::gocmd::build_final_text(&plan, &summary, &checks, &[], 1.0, &None, &[]);
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("checks:"))
+        .unwrap_or_else(|| panic!("no checks line in: {text}"));
+    assert_eq!(
+        line,
+        "checks: one — passed (failed 1 time before); \
+         two — passed (failed 2 times before); \
+         three — failed"
+    );
 }
 
 #[test]
