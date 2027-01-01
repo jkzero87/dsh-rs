@@ -182,7 +182,7 @@ Second GPU (when it is mounted): measure one card against two, then choose the m
 
 ## Two agents: order of work (2026-12-30)
 
-Done: direct plan of a divided request; the free card starts; no reviews by default; modules; joins that run only the needed checks, builds at the end; one session per module; a red join waits for the piece being written; time of each piece; READ (the code a piece needs, pasted in its prompt); the table of states (TAKEN, CHANGED, READY); the alarm of a piece; the larger reserve of the desktop card; the states without noise; the cutter (a request written normally in Rustia is divided into small cards by the program).
+Done: direct plan of a divided request; the free card starts; no reviews by default; modules; joins that run only the needed checks, builds at the end; one session per module; a red join waits for the piece being written; time of each piece; READ (the code a piece needs, pasted in its prompt); the table of states (TAKEN, CHANGED, READY); the alarm of a piece; the larger reserve of the desktop card; the states without noise; the cutter (a request written normally in Rustia is divided into small cards by the program); finished pieces join in a group with one run of the checks; a piece with nothing to change, or stuck, no longer stops the run; the final text gives each check the result of its last run.
 
 Next, in this order:
 1. Measure on a real run whether states, session per module and READ help: seconds to the first edit and tokens carried. Keep the session per module only if it helps.
@@ -193,7 +193,7 @@ How to cut a request: one concern per piece, 1 to 2 minutes; two modules of the 
 
 Ideas behind it: kits as in factories, release work only when it is ready as in construction, coordination through the shared work as in ants, one owner per block as in railway signals, a minimum grain size as in work stealing.
 
-Open in Rustia: the overlap in a narrow window; look at the dock while A and B both work.
+Open in Rustia: look at the dock while A and B both work.
 
 ## Own engine
 Base: Basalt at 4 bits with an agent-tuned draft model (RESULTS.md, 2026-12-23). Wide copy windows dropped: edits are 4% of the time and Basalt 0.11.0 has them. Order: fix the summary re-read in dsh-rs, own draft model, bridge (E5b) and conversation memory (E5d) on Basalt 0.11.0. Engine A/B: local-llm-lab notes/2026-12-20-engine-ab.md.

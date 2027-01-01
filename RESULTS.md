@@ -5004,3 +5004,10 @@ it was. Measured in app with `cargo test --offline` (511 passed, 0 failed,
 | `du -sh app/target/debug` | 19G | 2.7G |
 
 Full build after the change (`cargo clean` then `cargo test --offline`): 4m 05s.
+
+## Two agents, 2027-01-01
+
+- Group joins (eab9317, 18f91ba, 0f53e5b). First real run with them, 01:57: 6 pieces, 14.0 minutes, 1 fix; A worked 10.4 minutes and B 11.3. Both agents at work 72% of the time, nobody writing 17%; the average of 9 earlier runs was 47% and 22%. In that run one group failed its checks: the program joined the good pieces alone and sent only the bad one to be fixed.
+- Run of 12:57, a request divided by hand: 2 pieces, 5.3 minutes, 0 fixes; A 3.9 minutes, B 4.3.
+- Run of 13:12, a request written normally: 2 pieces, 5.2 minutes, 0 fixes; A 3.0 minutes, B 1.1. Planning took 70 s: 45 s to the first plan, 14 s to correct a READ line, 11 s for the coverage check. The two parts of the request were of different size, so B had nothing else to do.
+- The driver guard (crates/dsh-guard/src/driver.rs) stops the first command of a session that changes the NVIDIA driver or the kernel, and the approval card shows a warning. Its first version missed the real command, because its tests had only the short form: take the test from the command that really failed.
