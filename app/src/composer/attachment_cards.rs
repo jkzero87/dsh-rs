@@ -127,6 +127,9 @@ pub(crate) fn file_chip(path: &std::path::Path) -> AnyElement {
 }
 
 /// Attachments task: the file chip's tooltip — the full path, one line.
+/// Tooltips nobody can read (window task): the text carries the window's
+/// normal light ink explicitly, as [`super::super::strip::StripTooltip`]
+/// does — the background alone left it black on the dark card.
 pub(super) struct PathTooltip {
     pub(super) text: String,
 }
@@ -143,6 +146,7 @@ impl Render for PathTooltip {
             .rounded(px(6.))
             .text_sm()
             .font_family(theme::DOSSIS_FAMILY)
+            .text_color(theme::nn_ink())
             .child(self.text.clone())
     }
 }

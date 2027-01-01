@@ -535,6 +535,14 @@ pub fn apply_neon_nocturno(cx: &mut App, fonts_registered: bool) {
         theme.colors.muted_foreground = nn_dim_ink();
         theme.colors.border = nn_line();
         theme.colors.input = nn_line();
+        // Tooltips nobody can read (window task): the window's normal light
+        // ink over the solid card. The kit's own tooltip draws
+        // `popover_foreground` over the `popover` surface, so the two tokens
+        // carry every plain-text tooltip the kit draws (the composer's
+        // controls); the app's own tooltip cards (StripTooltip, PathTooltip,
+        // the row tooltip) paint the same pair themselves.
+        theme.colors.popover = nn_card_solid();
+        theme.colors.popover_foreground = nn_ink();
         // Accent: --nn-cyan at alpha 0.14, the faint tint gpui-base paints
         // behind inline `code` (full nn_cyan read as a neon bar). The bright
         // uses — the running dot, the focus ring — call nn_cyan() directly.

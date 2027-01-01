@@ -194,6 +194,86 @@ fn tooltip_texts_carry_explicit_readable_colours() {
     }
 }
 
+/// Tooltips nobody can read (window task): the kit's own plain-text
+/// tooltips take their ink from the theme's popover tokens — the window's
+/// normal light ink on the solid card — and `PathTooltip` paints the same
+/// pair itself. Both must read on the card at the 4.5:1 floor, next to the
+/// row tooltip test above.
+#[gpui_kit::test]
+fn composer_tooltips_read_on_the_card(cx: &mut TestAppContext) {
+    // The same WCAG helpers the test above carries (they are private there).
+    fn hsl_to_rgb(hsla: Hsla) -> (f32, f32, f32) {
+        let h = hsla.h;
+        let s = hsla.s;
+        let l = hsla.l;
+        let q = if l < 0.5 { l * (1. + s) } else { l + s - l * s };
+        let p = 2. * l - q;
+        let hue_to_rgb = |t: f32| -> f32 {
+            let mut t = t;
+            if t < 0. {
+                t += 1.;
+            }
+            if t > 1. {
+                t -= 1.;
+            }
+            if t < 1. / 6. {
+                p + (q - p) * 6. * t
+            } else if t < 1. / 2. {
+                q
+            } else if t < 2. / 3. {
+                p + (q - p) * (2. / 3. - t) * 6.
+            } else {
+                p
+            }
+        };
+        (hue_to_rgb(h + 1. / 3.), hue_to_rgb(h), hue_to_rgb(h - 1. / 3.))
+    }
+    fn luminance(c: Hsla) -> f32 {
+        let lin = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let (r, g, b) = hsl_to_rgb(c);
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+    fn contrast(fg: Hsla, bg: Hsla) -> f32 {
+        let (a, b) = (luminance(fg), luminance(bg));
+        let (light, dark) = if a > b { (a, b) } else { (b, a) };
+        (light + 0.05) / (dark + 0.05)
+    }
+
+    // The theme the window sets at startup (main.rs): the kit's dark mode,
+    // then the Neon Nocturno repaint. `gpui_kit::init` registers the theme
+    // registry the window's startup runs first too.
+    cx.update(gpui_kit::init);
+    cx.update(|app| {
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, app);
+        crate::theme::apply_neon_nocturno(app, false);
+    });
+    let (popover, popover_foreground) = cx.update(|app| {
+        let theme = gpui_kit::component::Theme::global(app);
+        (theme.popover, theme.popover_foreground)
+    });
+    // The kit tooltip's card is the window's solid card and its ink the
+    // normal light ink — the pair the app's own tooltip cards paint.
+    assert_eq!(popover, crate::theme::nn_card_solid());
+    assert_eq!(popover_foreground, crate::theme::nn_ink());
+    let kit_ratio = contrast(popover_foreground, popover);
+    assert!(
+        kit_ratio >= 4.5,
+        "the kit tooltip reads at {kit_ratio:.2}:1 on its card"
+    );
+    // PathTooltip's explicit ink on the same card.
+    let path_ratio = contrast(crate::theme::nn_ink(), crate::theme::nn_card_solid());
+    assert!(
+        path_ratio >= 4.5,
+        "the path tooltip reads at {path_ratio:.2}:1 on the card"
+    );
+}
+
 /// Dock-polish task STEP 3: the row hover state machine. A leave on a row
 /// that is not hovered does nothing — moving the pointer across rows fires
 /// leave-then-enter, and the leave of the old row must not clear the enter
