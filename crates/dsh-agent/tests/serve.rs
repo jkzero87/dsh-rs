@@ -7527,7 +7527,7 @@ fn bash_fetches_a_page_inside_the_normal_sandbox() {
 #[ignore = "needs systemd-run and bwrap"]
 fn real_dsh_web_search_through_the_sandboxed_bash_path() {
     let binary = dsh_web_binary();
-    let command = format!("{} search \"rust programming\" --en", binary.display());
+    let command = format!("{} search \"rust programming\" --zh \"rust 编程\"", binary.display());
     let (_frames, content) = run_web_command(&command, "search the web");
     println!("{content}");
     assert!(
