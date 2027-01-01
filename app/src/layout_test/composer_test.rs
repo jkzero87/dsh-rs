@@ -1880,15 +1880,14 @@ async fn six_queued_messages_fit_in_a_600x400_window(cx: &mut TestAppContext) {
         queue.origin.y + queue.size.height <= composer.origin.y,
         "the queue card overlaps the composer: {queue:?} vs {composer:?}"
     );
-    // Window task gave the empty card the dock's 32 px Send/Stop, so the
-    // control row is taller and the centred block in this 400 px window now
-    // reaches 8.5 px past the footer's top edge; the check allows 9 px.
-    // Attach-button task (Juan 2026-12-25): the "+ Attach" chip is wider
-    // than the bare "+", so in this 600 px window the control row wraps one
-    // line taller — the composer grew from 200 px to 238 px and the overlap
-    // is one control row (28 px); the check allows 29 px.
+    // Narrow composer (task): in this 600 px window the row is too narrow
+    // to hold the fixed width built with "+ Attach", so the chip draws as
+    // only "+" — the tooltip still carries the word Attach.
+    // With the chip narrow the controls row stays on one line: the composer
+    // no longer grows a control row taller over the footer, and the check
+    // below allows no overlap at all.
     assert!(
-        composer.origin.y + composer.size.height <= footer.origin.y + px(29.),
+        composer.origin.y + composer.size.height <= footer.origin.y + px(0.),
         "the footer overlaps the composer: {footer:?} vs {composer:?}"
     );
 

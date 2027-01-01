@@ -598,11 +598,24 @@ impl ChatView {
             "Ask"
         };
         let agents_short = if self.agents == 2 { "2" } else { "1" };
-        let fixed_width = shaped_width("+ Attach") + ROW_CHIP_PAD_X
+        // Narrow composer (task): the row budget also picks the attach
+        // chip's label. When the row is too narrow to hold the fixed width
+        // built with "+ Attach", the chip draws as only "+" — its tooltip
+        // still carries the word Attach. With room enough, and on the first
+        // frame with no probe yet, it keeps "+ Attach", so a wide window
+        // looks exactly as today.
+        let fixed_rest = ROW_CHIP_PAD_X
             + shaped_width(&effort_label(&effort_value)) + ROW_CHIP_PAD_X + ROW_CHIP_CARET
             + shaped_width(permission_label) + ROW_CHIP_PAD_X + ROW_CHIP_CARET
             + shaped_width(agents_short) + ROW_CHIP_PAD_X + ROW_CHIP_CARET
             + ROW_GAPS;
+        let attach_label =
+            if row_width.is_some_and(|w| w < shaped_width("+ Attach") + fixed_rest) {
+                "+"
+            } else {
+                "+ Attach"
+            };
+        let fixed_width = shaped_width(attach_label) + fixed_rest;
         // The model control shows the model name (idle, up) or a state
         // label (starting, stopping, off, not answering, failed): only the
         // name shrinks; a state label keeps its width and joins the fixed
@@ -1124,10 +1137,12 @@ impl ChatView {
         // own label ignores the size, so the text is the child div and the
         // button keeps the name as its accessibility label), one height
         // (`DOCK_CONTROL_H`), the same `#12303A` hover wash at radius 6 and
-        // `nn_cyan` text. The click does what it always did.
+        // `nn_cyan` text. The click does what it always did. Narrow composer
+        // (task): the child draws [`attach_label`] — "+" when the row is too
+        // narrow for "+ Attach".
         let mut attach = Button::new("attach-files")
             .accessibility_label("Attach files")
-            .child(div().text_size(px(15.)).child("+ Attach"))
+            .child(div().text_size(px(15.)).child(attach_label))
             .with_size(px(15. / 0.875))
             .h(theme::DOCK_CONTROL_H)
             .flex_shrink_0()
