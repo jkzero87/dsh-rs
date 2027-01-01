@@ -669,14 +669,25 @@ Do not plan again: take the next action now, in a small step.",
 /// prompt cache keeps its prefix. The loop calls it before every model
 /// call, the main one and the length-rejection retry alike — the one shared
 /// place of the entry points; with todo off the tools hand no text back and
-/// every request stays byte-identical.
+/// every request stays byte-identical. `newest` (the 2026-12-31 incident)
+/// carries the user's newest message while the model has not answered it:
+/// when the reminder is the last thing the position pushes, the lines
+/// naming it end the reminder, so the model answers the newest message
+/// and not an older one. The loop decides whether `newest` is Some once
+/// for the position, and the notebook takes the same lines only when the
+/// reminder does not fire, so the lines enter exactly once.
 fn inject_todo_reminder(
     conversation: &mut Conversation,
-    tools: &mut impl Tools,
+    text: Option<String>,
     turn: u64,
     log: &mut impl SessionLog,
+    newest: Option<&str>,
 ) {
-    if let Some(text) = tools.todo_reminder() {
+    if let Some(text) = text {
+        let text = match newest {
+            Some(newest) => format!("{text}\n\n{}", newest_note_lines(newest)),
+            None => text,
+        };
         conversation.push(&Message::User(text.clone()));
         log.user_message(turn, &text, "todo-reminder");
     }
@@ -686,17 +697,53 @@ fn inject_todo_reminder(
 /// compaction rewrote the conversation, the session's own map and findings
 /// enter as one more user message, logged with kind [`NOTEBOOK_KIND`]. It
 /// goes before the task-list reminder, in the same two places. Without a
-/// notebook, or without a compaction, nothing is pushed.
+/// notebook, or without a compaction, nothing is pushed. `newest` (the
+/// 2026-12-31 incident) carries the user's newest message while the model
+/// has not answered it: the lines naming it end the notes, so the model
+/// answers the newest message and not an older one.
 fn inject_notebook(
     conversation: &mut Conversation,
     compactor: &Compactor,
     turn: u64,
     log: &mut impl SessionLog,
+    newest: Option<&str>,
 ) {
     if let Some(text) = compactor.notebook_delivery() {
+        let text = match newest {
+            Some(newest) => format!("{text}\n\n{}", newest_note_lines(newest)),
+            None => text,
+        };
         conversation.push(&Message::User(text.clone()));
         log.user_message(turn, &text, NOTEBOOK_KIND);
     }
+}
+
+/// Whether a note pushed now names the user's newest message (the
+/// 2026-12-31 incident): while the model has not answered the user's
+/// message the newest text rides the note; once a reply has entered — a
+/// compaction in the middle of a turn — the notes stay byte-identical to
+/// before the incident.
+fn newest_note(newest: Option<&str>, answered: bool) -> Option<&str> {
+    if answered {
+        None
+    } else {
+        newest
+    }
+}
+
+/// The lines that end a note when the user's newest message has no
+/// assistant reply after it yet (the 2026-12-31 incident): a compaction at
+/// the start of a turn pushed the harness notes after the user's new
+/// message, and the model followed an older unanswered message. The
+/// newest text rides the note, cut to its first 400 characters, quoted as
+/// it is.
+fn newest_note_lines(newest: &str) -> String {
+    const NEWEST_MAX_CHARS: usize = 400;
+    let cut: String = newest.chars().take(NEWEST_MAX_CHARS).collect();
+    format!(
+        "The user's newest message came right before these notes. \
+Answer that message now; older requests above are not the current one. It says:\n\"{cut}\""
+    )
 }
 
 /// The steer inbox (the 2026-12-26 task): take every text the session's
@@ -706,28 +753,31 @@ fn inject_notebook(
 /// interrupt flag — at its boundaries, before every model call — and an
 /// interrupt stops the turn whatever the inbox holds; `exec` has no inbox.
 /// Each text is logged with kind "user" and joins the user ledger, like the
-/// opening user messages of the turn, so a resume rebuilds it.
+/// opening user messages of the turn, so a resume rebuilds it. The texts
+/// ride back (the 2026-12-31 incident): a text that joined the running turn
+/// is the user's newest message too, so the position's notes name it.
 fn drain_steering(
     conversation: &mut Conversation,
     turn: u64,
     log: &mut impl SessionLog,
     mut user_ledger: Option<&mut UserLedger>,
     stop: Option<&StopState>,
-) {
+) -> Vec<String> {
     let Some(stop) = stop else {
-        return;
+        return Vec::new();
     };
     let texts: Vec<String> = {
         let mut inbox = stop.inbox.lock().unwrap_or_else(|p| p.into_inner());
         inbox.drain(..).collect()
     };
-    for text in texts {
+    for text in &texts {
         conversation.push(&Message::User(text.clone()));
-        log.user_message(turn, &text, "user");
+        log.user_message(turn, text, "user");
         if let Some(ledger) = user_ledger.as_deref_mut() {
-            ledger.push(turn, &text);
+            ledger.push(turn, text);
         }
     }
+    texts
 }
 
 /// Whether the steer inbox still holds texts: a reply without tool calls
@@ -762,6 +812,15 @@ fn run_logged_inner(
     // step's tool results, never between them.
     let mut repeat_guard = RepeatGuard::default();
     let turn = start_turn;
+    // The user's newest typed message of the turn (the 2026-12-31
+    // incident): the text of the newest opening of kind "user", replaced
+    // by every steer text that joins the turn. `answered` says whether the
+    // model has replied since: a compaction after the reply leaves the
+    // harness notes byte-identical — the user's message is not the last
+    // one then. A harness message (notes, reminders, instructions, time
+    // context) is never the newest user message.
+    let mut newest_user: Option<String> = None;
+    let mut answered = false;
     log.turn_start(turn);
     for step in 1..=max_steps {
         let step = step as u64;
@@ -776,6 +835,12 @@ fn run_logged_inner(
                 // time line) are not the user's, so they never enter it.
                 if message.kind == "user" && let Some(ledger) = user_ledger.as_deref_mut() {
                     ledger.push(turn, &message.text);
+                }
+                // The 2026-12-31 incident: the newest opening of kind
+                // "user" is the user's newest message. A later opening of
+                // kind "user" replaces it; every other kind never is it.
+                if message.kind == "user" {
+                    newest_user = Some(message.text.clone());
                 }
             }
             log.request_header();
@@ -828,22 +893,54 @@ fn run_logged_inner(
         {
             tools.todo_compacted();
         }
+        // The notes of the position decide their suffix together (the
+        // 2026-12-31 incident): when the user's newest message has no
+        // assistant reply after it yet, the lines naming it end the LAST
+        // message the position pushes — the reminder when it fires, the
+        // notebook otherwise — so the lines enter exactly once. Taking the
+        // reminder text here is its anchor; it enters after the steer
+        // inbox, as before, and the reminder's suffix follows the steer
+        // texts that join the turn.
+        let reminder = tools.todo_reminder();
         if let Some((compactor, _)) = compaction.as_ref() {
-            inject_notebook(conversation, compactor, turn, log);
+            inject_notebook(
+                conversation,
+                compactor,
+                turn,
+                log,
+                // The lines enter exactly once: on the reminder when it
+                // fires — it is the last message the position pushes — and
+                // on the notebook only when the reminder does not fire.
+                if reminder.is_some() {
+                    None
+                } else {
+                    newest_note(newest_user.as_deref(), answered)
+                },
+            );
         }
         // The steer inbox (the 2026-12-26 task): every text the session
         // queued with `session/steer` enters at the END of the conversation
         // before the request is built — the main path, just before the
         // task-list reminder. Nothing before it is rewritten, so the prompt
-        // cache keeps its prefix.
-        drain_steering(
+        // cache keeps its prefix. A text that joined the running turn is
+        // the user's newest message too (the 2026-12-31 incident).
+        for text in drain_steering(
             conversation,
             turn,
             log,
             user_ledger.as_deref_mut(),
             stop.as_deref(),
+        ) {
+            newest_user = Some(text);
+            answered = false;
+        }
+        inject_todo_reminder(
+            conversation,
+            reminder,
+            turn,
+            log,
+            newest_note(newest_user.as_deref(), answered),
         );
-        inject_todo_reminder(conversation, tools, turn, log);
         let mut request_messages_end = conversation.messages_end();
         let request = conversation.request();
         let mut request_bytes = request.len();
@@ -876,10 +973,26 @@ fn run_logged_inner(
             reply = if compacted {
                 // The summary spliced a checkpoint: the task-list reminder
                 // fires once after it, at the END of the conversation, then
-                // the retried request is built.
+                // the retried request is built. The notes of the position
+                // decide their suffix together (the 2026-12-31 incident):
+                // when the user's newest message has no assistant reply
+                // after it yet, the lines naming it end the LAST message
+                // the position pushes — the reminder when it fires, the
+                // notebook otherwise — so the lines enter exactly once.
                 tools.todo_compacted();
-                inject_notebook(conversation, compactor, turn, log);
-                inject_todo_reminder(conversation, tools, turn, log);
+                let reminder = tools.todo_reminder();
+                let newest = newest_note(newest_user.as_deref(), answered);
+                // The lines enter exactly once: on the reminder when it
+                // fires — it is the last message the position pushes — and
+                // on the notebook only when the reminder does not fire.
+                inject_notebook(
+                    conversation,
+                    compactor,
+                    turn,
+                    log,
+                    if reminder.is_some() { None } else { newest },
+                );
+                inject_todo_reminder(conversation, reminder, turn, log, newest);
                 request_messages_end = conversation.messages_end();
                 let request = conversation.request();
                 request_bytes = request.len();
@@ -948,6 +1061,10 @@ fn run_logged_inner(
                 .retain(|block| !matches!(block, Block::ToolCall { .. }));
         }
         log.assistant_message(turn, step, &reply);
+        // The model has replied since the user's newest message (the
+        // 2026-12-31 incident): the next compaction's notes stay
+        // byte-identical — the user's message is not the last one then.
+        answered = true;
         // The context count (this task): one `context/parts` event of its
         // own per reply that entered the conversation — what the request
         // the reply answered was filled with, in bytes per category, and
