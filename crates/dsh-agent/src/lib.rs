@@ -24,6 +24,7 @@ pub mod notebook;
 pub mod pairturn;
 pub mod read_output;
 pub mod repeat;
+pub mod repeat_notice;
 pub mod search_notice;
 pub mod serve;
 pub mod session_log;
