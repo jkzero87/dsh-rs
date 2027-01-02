@@ -989,13 +989,13 @@ const PRINTING: [&str; 9] =
 /// Of those, the ones that always succeed: `&&` after them always goes on.
 const ALWAYS_SUCCEED: [&str; 5] = ["cd", "echo", "printf", "pwd", "true"];
 
-struct Segment {
-    words: Vec<String>,
+pub(crate) struct Segment {
+    pub(crate) words: Vec<String>,
     /// Joined to the one before by `&&`; otherwise by `;`, a new line, or
     /// nothing.
-    and: bool,
+    pub(crate) and: bool,
     /// Its output does not reach the model as it is: a pipe or a redirect.
-    diverted: bool,
+    pub(crate) diverted: bool,
 }
 
 /// The files a command showed with `sed -n 'A,Bp'`, `cat`, `head` or `tail`,
@@ -1107,7 +1107,7 @@ fn reader(words: &[String]) -> Option<Vec<(String, Seen)>> {
 
 /// Splits a command into its segments, or `None` when it holds anything but
 /// plain words, quotes, `;`, `&&`, `|`, new lines and simple redirects.
-fn split_command(command: &str) -> Option<Vec<Segment>> {
+pub(crate) fn split_command(command: &str) -> Option<Vec<Segment>> {
     let mut segments: Vec<Segment> = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut word: Option<String> = None;

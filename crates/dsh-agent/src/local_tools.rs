@@ -57,6 +57,7 @@ use crate::escalation;
 use crate::forget::FOLD_NOTE_START;
 use crate::jobs::{JobExit, JobRegistry};
 use crate::read_output::render_read;
+use crate::search_notice;
 use crate::ToolCall;
 
 /// The default wall-clock budget for one `bash` command.
@@ -576,6 +577,7 @@ impl LocalTools {
     /// kills the command, exactly as before the jobs piece.
     fn bash_foreground(&self, plan: &BashPlan, confined: bool) -> (String, bool) {
         let spec = self.exec_spec(plan, confined);
+        let started = Instant::now();
         let result = match self.interrupted.as_ref() {
             // Piece 10 step 1: with the session's interrupt flag, a running
             // command polls it and its scope is killed when it is raised.
@@ -620,7 +622,9 @@ impl LocalTools {
         } else {
             None
         };
-        let text = render_bash(&BashResult {
+        // Whether the call settled clean: the notice only rides a zero exit.
+        let settled = matches!(exit, Exit::Code(0));
+        let mut text = render_bash(&BashResult {
             stdout: Stream {
                 text: &result.stdout.text,
                 truncated: result.stdout.truncated,
@@ -640,6 +644,16 @@ impl LocalTools {
             stopped: None,
             denied_mode,
         });
+        // The slow-search notice: a call that ran nothing but a recursive
+        // search for 10 s or more carries one last line. A call that failed
+        // for another reason, timed out or was denied never does.
+        if settled
+            && !result.timed_out
+            && denied_mode.is_none()
+            && let Some(line) = search_notice::slow_search_notice(&plan.command, started.elapsed())
+        {
+            search_notice::append_notice(&mut text, &line);
+        }
         // A ran call is never an error, whatever it printed: non-zero exits
         // and sandbox denials are reported, not errored (dsh's rule).
         (text, false)
@@ -711,6 +725,7 @@ impl LocalTools {
             // logger's, which dsh-rs does not carry at this level.
             Err(_refused) => return self.bash_foreground(plan, confined),
         };
+        let started = Instant::now();
         let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
         loop {
             jobs.sweep();
@@ -719,7 +734,7 @@ impl LocalTools {
                 // id, so the record leaves with this result.
                 let (out, err) = jobs.capture_pair(&id);
                 jobs.remove(&id);
-                let text = self.render_job_result(plan, confined, &out, &err, &exit);
+                let text = self.render_job_result(plan, confined, &out, &err, &exit, started.elapsed());
                 return (text, false);
             }
             if let Some(flag) = &self.interrupted && flag.load(Ordering::SeqCst) {
@@ -754,13 +769,16 @@ impl LocalTools {
     /// streams, the exit classification and the sandbox denial notes, the
     /// same shape [`Self::bash_foreground`] renders from the executor's
     /// result. A job that settled inside the call's timeout never timed out.
+    /// `took` is the wall-clock the call waited; it feeds the slow-search
+    /// notice.
     fn render_job_result(
         &self,
-        _plan: &BashPlan,
+        plan: &BashPlan,
         confined: bool,
         out: &crate::jobs::JobCapture,
         err: &crate::jobs::JobCapture,
         exit: &JobExit,
+        took: Duration,
     ) -> String {
         let out_spill = out
             .spill_path
@@ -787,7 +805,9 @@ impl LocalTools {
                 None => Exit::Code(0),
             }
         };
-        render_bash(&BashResult {
+        // Whether the call settled clean: the notice only rides a zero exit.
+        let settled = matches!(exit, Exit::Code(0));
+        let mut text = render_bash(&BashResult {
             stdout: Stream {
                 text: &out.text,
                 truncated: out.truncated,
@@ -802,7 +822,17 @@ impl LocalTools {
             timed_out_ms: None,
             stopped: None,
             denied_mode,
-        })
+        });
+        // The slow-search notice, on the same rule as
+        // [`Self::bash_foreground`]: a settled job that failed for another
+        // reason or was denied never carries it.
+        if settled
+            && denied_mode.is_none()
+            && let Some(line) = search_notice::slow_search_notice(&plan.command, took)
+        {
+            search_notice::append_notice(&mut text, &line);
+        }
+        text
     }
 
     /// `grep`: one ripgrep content search, rendered like dsh's grep tool.
