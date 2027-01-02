@@ -794,6 +794,9 @@ fn run_phase(
     for agent in [Agent::A, Agent::B] {
         let dir = hands.copy(agent);
         git(&dir, &["fetch", "origin", "main"])?;
+        // The copy's main may hold commits the run did not join: save them
+        // in refs/rescue before the reset takes them away.
+        rescue_unjoined(&dir)?;
         hands.reset(agent, "origin/main")?;
     }
     for name in ["a", "b", "join"] {
@@ -855,6 +858,35 @@ fn run_phase(
         }
     };
     crate::pair::run(&hands, board, &worker, &checks, limit, &on_event)
+}
+
+/// The commits the copy's main holds that origin/main does not have and does
+/// not already carry the same change of (git cherry): each saved in
+/// refs/rescue/<short commit> in that copy, and the copy with the saved
+/// commits said in one line on stderr. A commit already in main with the
+/// same change does not count and is not saved.
+fn rescue_unjoined(dir: &Path) -> Result<(), String> {
+    let cherry = git(dir, &["cherry", "origin/main", "main"])?;
+    let mut saved: Vec<String> = Vec::new();
+    for line in cherry.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("+") {
+            continue;
+        }
+        let sha = match words.next() {
+            Some(sha) => sha,
+            None => continue,
+        };
+        let short = git(dir, &["rev-parse", "--short", sha])?
+            .trim()
+            .to_string();
+        git(dir, &["update-ref", &format!("refs/rescue/{short}"), sha])?;
+        saved.push(short);
+    }
+    if !saved.is_empty() {
+        eprintln!("rescue: {}: {}", dir.display(), saved.join(", "));
+    }
+    Ok(())
 }
 
 /// The work-ahead prompt of piece `id`: [`AHEAD_PROMPT`] with its {CARD} —

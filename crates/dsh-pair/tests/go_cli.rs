@@ -617,6 +617,105 @@ fn a_plan_with_one_task_runs() {
     assert!(commits(&t.repo()) > 1, "the run did not commit");
 }
 
+/// "run_phase rescues unjoined commits before the reset." The first go run
+/// ends; then the main repo gets a change of its own while home/a still
+/// has the old README, and home/a gets one new commit and one commit that
+/// repeats the main repo's change. The second go run saves the new commit
+/// in refs/rescue and says the rescue on stderr; the repeat is already in
+/// main with the same change, so it is not saved.
+#[test]
+fn the_second_run_rescues_the_unjoined_commits_of_a_copy() {
+    let t = Temp::new("rescue");
+    let plan = json!({
+        "goal": "ship",
+        "tasks": [{
+            "title": "one",
+            "request": "write a.txt",
+            "files": ["a.txt"],
+            "minutes": 10,
+            "review": false
+        }]
+    })
+    .to_string();
+    // The first run ends.
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "auto")
+        .env("FAKE_SERVE_PLAN", plan.clone())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    assert!(status.success(), "the first run did not end Ok: {lines:?}");
+
+    // The main repo gets a change of its own: the README gains one line.
+    std::fs::write(t.repo().join("README.md"), "read me\nline\n").unwrap();
+    git(&t.repo(), &["add", "README.md"]);
+    git(&t.repo(), &["commit", "-qm", "main change"]);
+
+    // home/a: one new commit, then the same change as the main repo's —
+    // home/a's README is still the old one, so the patch is the same.
+    let a = t.home().join("a");
+    std::fs::write(a.join("new.txt"), "new\n").unwrap();
+    git(&a, &["add", "new.txt"]);
+    git(&a, &["commit", "-qm", "new change"]);
+    let new_short = git(&a, &["rev-parse", "--short", "HEAD"])
+        .trim()
+        .to_string();
+    std::fs::write(a.join("README.md"), "read me\nline\n").unwrap();
+    git(&a, &["add", "README.md"]);
+    git(&a, &["commit", "-qm", "repeat change"]);
+    let repeat_short = git(&a, &["rev-parse", "--short", "HEAD"])
+        .trim()
+        .to_string();
+
+    // The second run ends.
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "auto")
+        .env("FAKE_SERVE_PLAN", plan)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "the second run did not end Ok: {stderr}\n{lines:?}");
+
+    // The copy holds the rescue ref of the new commit only.
+    let refs = git(&a, &["for-each-ref", "--format=%(refname)", "refs/rescue/"]);
+    assert!(
+        refs.contains(&format!("refs/rescue/{new_short}")),
+        "no rescue ref of the new commit in: {refs}"
+    );
+    assert!(
+        !refs.contains(&format!("refs/rescue/{repeat_short}")),
+        "the repeat, already in main with the same change, was rescued: {refs}"
+    );
+    // The rescue line names the copy and the saved commits.
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("rescue:"))
+        .unwrap_or_else(|| panic!("no rescue line in stderr: {stderr}"));
+    assert!(
+        line.contains(a.display().to_string().as_str()) && line.contains(&new_short),
+        "the rescue line does not name the copy and the commit: {line}"
+    );
+}
+
 /// "a one-task plan over two files is sent back once, and the two-task plan
 /// that follows runs." The fake answers the first planner reply with a one
 /// task plan over a.txt and b.txt (FAKE_SERVE_PLAN) and the next with the
