@@ -3829,9 +3829,8 @@ fn three_pieces_early_write_join_with_the_content_of_a_run_without_early_writes(
         assert_eq!(summary.board.state(id), State::Joined, "task {id}");
     }
     // The early write: piece 1, landed clean.
-    assert_eq!(summary.early.len(), 1, "early records: {:?}", summary.early);
-    assert_eq!(summary.early[0].id, 1, "the early piece: {:?}", summary.early);
-    assert_eq!(summary.early[0].land, dsh_pair::pair::Land::Clean, "the early piece did not land clean");
+    let rec = summary.early.iter().find(|r| r.id == 1).expect("an early record for piece 1");
+    assert_eq!(rec.land, dsh_pair::pair::Land::Clean, "the early piece did not land clean");
     // The shared file in main holds the same lines as the run without early
     // writes (the order of the joins may differ, so the lines are compared
     // as a set).
@@ -3987,7 +3986,7 @@ impl Worker for ConflictSettle {
         self.settled_files.lock().unwrap().extend(conflict.iter().cloned());
         match &self.settle_answer {
             Ok(_) => {
-                std::fs::write(copy.join(&task.files[0]), "settled\n").unwrap();
+                std::fs::write(copy.join(&task.files[0]), format!("settled {}\n", task.id)).unwrap();
                 git(copy, &["add", &task.files[0]]);
                 git(copy, &["commit", "-qm", "settled"]);
                 self.settle_answer.clone()
@@ -4024,8 +4023,8 @@ fn a_conflict_sends_the_files_to_settle_and_its_commit_is_what_is_joined() {
     let files = worker.settled_files.lock().unwrap().clone();
     assert!(files.iter().any(|f| f == "shared.txt"), "settle files: {files:?}");
     // The early write landed settled.
-    assert_eq!(summary.early.len(), 1, "early records: {:?}", summary.early);
-    assert_eq!(summary.early[0].land, dsh_pair::pair::Land::Settled, "the early piece did not land settled");
+    let rec = summary.early.iter().find(|r| r.id == 1).expect("an early record for piece 1");
+    assert_eq!(rec.land, dsh_pair::pair::Land::Settled, "the early piece did not land settled");
     // settle's commit is what is joined: main carries "settled".
     for id in 0..3 {
         assert_eq!(summary.board.state(id), State::Joined, "task {id}");
@@ -4276,4 +4275,121 @@ fn two_early_writes_in_a_chain_land_in_order() {
         "piece 0 is in the joined list of {} Join events",
         piece0_joins.load(Ordering::SeqCst)
     );
+}
+
+/// The worker of the free-agent test: the write of piece 0 waits for the
+/// gate "one is written", then writes and commits; the write of piece 1
+/// writes, commits and opens that gate as its last act; the write of piece
+/// 2 creates the FLAG file as its first act, then writes and commits. Each
+/// write replaces line 5 + 10 * id of far.txt with "piece ID".
+struct FreeAgent {
+    one_written: Arc<Gate>,
+    flag: PathBuf,
+}
+
+impl Worker for FreeAgent {
+    fn works_ahead(&self) -> bool {
+        true
+    }
+
+    fn writes_early(&self) -> bool {
+        true
+    }
+
+    fn write(&self, _agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+        if task.id == 0 && !self.one_written.wait(Duration::from_secs(20)) {
+            return Err("the write of piece 1 never ended".into());
+        }
+        if task.id == 2 {
+            std::fs::write(&self.flag, "flag\n").unwrap();
+        }
+        let path = copy.join(&task.files[0]);
+        let mut lines: Vec<String> = read(&path).lines().map(str::to_string).collect();
+        lines[5 + 10 * task.id - 1] = format!("piece {}", task.id);
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        git(copy, &["add", &task.files[0]]);
+        git(copy, &["commit", "-qm", &format!("piece {}", task.id)]);
+        if task.id == 1 {
+            self.one_written.open();
+        }
+        Ok(String::new())
+    }
+
+    fn review(&self, _agent: Agent, _copy: &Path, _task: &Task, _diff: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, copy: &Path, task: &Task, _report: &str) -> Result<String, String> {
+        append(copy, &task.files[0], &format!("{} line\n", task.id));
+        Ok(String::new())
+    }
+}
+
+/// "a free agent begins early while the other waits for its base": three
+/// pieces on one file, no needs, no review. The write of piece 0 waits for
+/// the write of piece 1 to end; piece 1 is an early write and piece 2 the
+/// early write of the other agent, begun on top of what the first kept
+/// while it waits. The join of piece 0 carries a check that waits for a
+/// FLAG file the write of piece 2 creates, so the join cannot end before
+/// the write of 2 has begun, and that can only begin while the first is
+/// in its wait.
+#[test]
+fn a_free_agent_begins_early_while_the_other_waits_for_its_base() {
+    let t = Temp::new("early-free-agent");
+    let (main_repo, hands) = setup(&t);
+    // far.txt with 30 lines, committed in the main repo before the run.
+    let far: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(main_repo.join("far.txt"), far).unwrap();
+    git(&main_repo, &["add", "far.txt"]);
+    git(&main_repo, &["commit", "-qm", "far.txt"]);
+    let mut board = Board::new();
+    board.add("one", vec!["far.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["far.txt".into()], vec![], false).unwrap();
+    board.add("three", vec!["far.txt".into()], vec![], false).unwrap();
+    // The FLAG file of the check, in the temp folder, which does not exist
+    // at the start; the check waits for it, up to 20 seconds.
+    let flag = t.root.join("FLAG");
+    assert!(!flag.exists());
+    let check = Check {
+        dir: t.root.clone(),
+        args: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "i=0; while [ ! -e FLAG ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; [ -e FLAG ]".into(),
+        ],
+        paths: vec![],
+    };
+    let one_written = Arc::new(Gate::new());
+    let worker = FreeAgent {
+        one_written: Arc::clone(&one_written),
+        flag: flag.clone(),
+    };
+    let summary = run(&hands, board, &worker, &[check], Duration::from_secs(60), |_| {}).unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    for id in 0..3 {
+        assert_eq!(summary.board.state(id), State::Joined, "task {id}");
+    }
+    // The two early writes: pieces 1 and 2, both clean.
+    let mut early = summary.early.clone();
+    early.sort_by_key(|r| r.id);
+    assert_eq!(early.len(), 2, "early records: {:?}", summary.early);
+    assert_eq!(early[0].id, 1, "the early pieces: {:?}", early);
+    assert_eq!(early[1].id, 2, "the early pieces: {:?}", early);
+    for rec in &early {
+        assert_eq!(rec.land, dsh_pair::pair::Land::Clean, "the early piece {} did not land clean", rec.id);
+    }
+    // far.txt in main: the three changed lines and the other 27 intact.
+    let far = read(&main_repo.join("far.txt"));
+    let lines: Vec<&str> = far.lines().collect();
+    assert_eq!(lines.len(), 30, "far.txt: {far:?}");
+    assert_eq!(lines[4], "piece 0", "far.txt: {far:?}");
+    assert_eq!(lines[14], "piece 1", "far.txt: {far:?}");
+    assert_eq!(lines[24], "piece 2", "far.txt: {far:?}");
+    for n in 1..=30 {
+        if n == 5 || n == 15 || n == 25 {
+            continue;
+        }
+        assert_eq!(lines[n - 1], &format!("line {n}"), "far.txt line {n}: {far:?}");
+    }
+    assert!(flag.exists(), "the write of piece 2 never created the FLAG");
 }

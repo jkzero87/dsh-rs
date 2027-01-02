@@ -409,6 +409,20 @@ impl Hands {
     /// from the checkout on — returns the copy to main, clean, and the
     /// error still goes out: the agent's next write finds it on main.
     pub fn peek(&self, agent: Agent) -> Result<Peeked, String> {
+        self.peek_with(agent, None)
+    }
+
+    /// As [`Hands::peek`], but the commit the copy starts from is `commit`
+    /// — fetched from the other copy in place of its HEAD, where it stays
+    /// reachable under `refs/early/<id>` — and no uncommitted file is
+    /// looked at: there is no draft.
+    pub fn peek_at(&self, agent: Agent, commit: &str) -> Result<Peeked, String> {
+        self.peek_with(agent, Some(commit))
+    }
+
+    /// The peek itself, as [`Hands::peek`] and [`Hands::peek_at`]: the
+    /// commit `at` of the other copy, or its HEAD when None.
+    fn peek_with(&self, agent: Agent, at: Option<&str>) -> Result<Peeked, String> {
         let dir = self.copy(agent);
         let status = git(&dir, &["status", "--porcelain"])?;
         if !status.trim().is_empty() {
@@ -419,9 +433,12 @@ impl Hands {
             ));
         }
         let other = self.copy(agent.other());
-        // The HEAD of the other copy: read there only, never with its
-        // index lock.
-        let tip = git(&other, &["--no-optional-locks", "rev-parse", "HEAD"])?;
+        // The commit to put in the copy: the HEAD of the other copy, or the
+        // one given — read there only, never with its index lock.
+        let tip = match at {
+            None => git(&other, &["--no-optional-locks", "rev-parse", "HEAD"])?,
+            Some(commit) => commit.to_string(),
+        };
         let tip = tip.trim().to_string();
         // The commit branch main had before peek: keep brings it back
         // whatever the work ahead did to the copy.
@@ -429,7 +446,7 @@ impl Hands {
         git(&dir, &[OsStr::new("fetch"), other.as_os_str(), OsStr::new(&tip)])?;
         // From the checkout on the copy changes: any error returns it to
         // main, clean, and the error goes out as it is.
-        match peek_into(&dir, &other, &tip) {
+        match peek_into(&dir, &other, &tip, at.is_none()) {
             Err(e) => {
                 let _ = git(&dir, &["checkout", "--force", "main"]);
                 let _ = git(&dir, &["clean", "-fd"]);
@@ -790,49 +807,52 @@ fn agent_dir(agent: Agent) -> &'static str {
 }
 
 /// What [`Hands::peek`] does after the fetch: the detached checkout of the
-/// other's HEAD, the copy of what it has not committed, and the draft
+/// other's HEAD — or of the commit given, in [`Hands::peek_at`], with no
+/// draft — and the copy of what it has not committed, and the draft
 /// commit. Any Err here is one that comes once peek started to change the
 /// copy: the caller returns the copy to main and gives the Err out.
-fn peek_into(dir: &Path, other: &Path, tip: &str) -> Result<String, String> {
+fn peek_into(dir: &Path, other: &Path, tip: &str, draft: bool) -> Result<String, String> {
     git(dir, &["checkout", "--detach", tip])?;
-    // What the other has not committed, as one commit on top: every
-    // changed, deleted and new file of its status, binary files too;
-    // the ignored ones are not in the status and never come. The status
-    // reads with -z, so a name with a space, a quote or an accent comes
-    // whole, and a rename carries its old and its new name.
-    let status = git(
-        &other,
-        &["--no-optional-locks", "status", "--porcelain", "-uall", "-z"],
-    )?;
-    let mut entries = status.split('\0').filter(|e| !e.is_empty());
-    while let Some(entry) = entries.next() {
-        if entry.len() < 4 {
-            continue;
-        }
-        let x = entry.as_bytes()[0];
-        let y = entry.as_bytes()[1];
-        let path = &entry[3..];
-        if x == b'R' || x == b'C' {
-            // A rename or a copy: with -z the new name comes first and the
-            // old name next. The new one goes in; the old is gone from the
-            // copy.
-            if let Some(old) = entries.next() {
-                copy_file(other, dir, path)?;
-                let _ = std::fs::remove_file(dir.join(old));
+    if draft {
+        // What the other has not committed, as one commit on top: every
+        // changed, deleted and new file of its status, binary files too;
+        // the ignored ones are not in the status and never come. The status
+        // reads with -z, so a name with a space, a quote or an accent comes
+        // whole, and a rename carries its old and its new name.
+        let status = git(
+            &other,
+            &["--no-optional-locks", "status", "--porcelain", "-uall", "-z"],
+        )?;
+        let mut entries = status.split('\0').filter(|e| !e.is_empty());
+        while let Some(entry) = entries.next() {
+            if entry.len() < 4 {
+                continue;
             }
-        } else if x == b'D' || y == b'D' {
-            // Deleted in the other copy, in the index or in the working
-            // tree: gone here too, when it is here.
-            let _ = std::fs::remove_file(dir.join(path));
-        } else {
-            copy_file(other, dir, path)?;
+            let x = entry.as_bytes()[0];
+            let y = entry.as_bytes()[1];
+            let path = &entry[3..];
+            if x == b'R' || x == b'C' {
+                // A rename or a copy: with -z the new name comes first and the
+                // old name next. The new one goes in; the old is gone from the
+                // copy.
+                if let Some(old) = entries.next() {
+                    copy_file(other, dir, path)?;
+                    let _ = std::fs::remove_file(dir.join(old));
+                }
+            } else if x == b'D' || y == b'D' {
+                // Deleted in the other copy, in the index or in the working
+                // tree: gone here too, when it is here.
+                let _ = std::fs::remove_file(dir.join(path));
+            } else {
+                copy_file(other, dir, path)?;
+            }
         }
-    }
-    // One commit on top, only when there is something.
-    let status = git(dir, &["status", "--porcelain"])?;
-    if !status.trim().is_empty() {
-        git(dir, &["add", "-A"])?;
-        git(dir, &["commit", "-qm", "the draft of the other agent"])?;
+        // One commit on top, only when there is something.
+        let status = git(dir, &["status", "--porcelain"])?;
+        if !status.trim().is_empty() {
+            git(dir, &["add", "-A"])?;
+            git(dir, &["commit", "-qm", "the draft of the other agent"])?;
+        }
     }
     head(dir)
 }

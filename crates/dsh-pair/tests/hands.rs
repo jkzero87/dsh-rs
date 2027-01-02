@@ -1278,6 +1278,49 @@ fn peek_with_nothing_uncommitted_makes_no_draft_commit() {
 }
 
 #[test]
+fn peek_at_puts_the_kept_commit_of_the_other_copy_in_place_of_its_head_and_looks_at_no_uncommitted_file() {
+    let t = Temp::new("peek-at");
+    let main_repo = repo(&t, "main");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    identity(&home.join("a"));
+    identity(&home.join("b"));
+    let a = hands.copy(Agent::A);
+    let b = hands.copy(Agent::B);
+    // B commits the early work under refs/early/5, out of its main, and
+    // leaves its main checked out with an uncommitted file.
+    write(&b, "base.txt", "early\n");
+    add(&b, "base.txt");
+    let c_early = commit(&b, "the early work");
+    git(&b, &["update-ref", "refs/early/5", &c_early]);
+    git(&b, &["reset", "--hard", "HEAD~1"]);
+    write(&b, "base.txt", "dirty\n");
+    let b_status = git(&b, &["status", "--porcelain", "-uall"]);
+    let b_head = git(&b, &["rev-parse", "HEAD"]).trim().to_string();
+    // A's copy is clean on main.
+    assert!(git(&a, &["status", "--porcelain"]).trim().is_empty());
+    // peek_at with the kept commit: the copy holds the content of the
+    // commit, not the uncommitted file of the other copy.
+    let peeked = hands.peek_at(Agent::A, &c_early).unwrap();
+    assert_eq!(peeked.start, c_early, "the start is the kept commit");
+    assert_eq!(git(&a, &["rev-parse", "HEAD"]).trim(), c_early, "the start");
+    assert!(
+        git(&a, &["branch", "--show-current"]).trim().is_empty(),
+        "the copy is detached on the kept commit"
+    );
+    assert_eq!(read(&a.join("base.txt")), "early\n", "the content of the commit");
+    let subjects = git(&a, &["log", "--format=%s", "-3"]);
+    assert!(
+        !subjects.contains("the draft of the other agent"),
+        "a draft commit was made: {subjects}"
+    );
+    // The other copy is left alone: same status, HEAD and file contents.
+    assert_eq!(git(&b, &["status", "--porcelain", "-uall"]), b_status);
+    assert_eq!(git(&b, &["rev-parse", "HEAD"]).trim(), b_head);
+    assert_eq!(read(&b.join("base.txt")), "dirty\n");
+}
+
+#[test]
 fn keep_saves_the_commit_and_the_half_done_file_under_refs_ahead_and_returns_the_copy_to_main() {
     let t = Temp::new("keep");
     let main_repo = repo(&t, "main");

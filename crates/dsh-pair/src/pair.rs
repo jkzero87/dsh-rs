@@ -16,19 +16,27 @@
 //!
 //! An early write: when [`Worker::writes_early`] is true, a free agent may
 //! start for real a Ready piece whose needs are done or are being written
-//! by the other agent; the agent that begins the piece keeps it and the
-//! piece is never cut. When its worker ends, the agent waits on the condvar
-//! until every piece the piece is built on is Joined or closed. No two waits
-//! can hold each other: the base of a piece is fixed when it starts — the
-//! piece the other agent was writing then, and the entries of its line then
-//! — and every piece of a base was started before the piece itself, since
-//! the other agent's writing and its line were there before the start. A
-//! wait ends when its piece is Joined or closed, and joins run the whole
-//! time: the waiting thread holds no lock, and the join thread waits for no
-//! agent's wait but the busy rules, which follow the same start order. So
-//! the waits follow the order in which pieces were started: a piece waits
-//! only for earlier pieces, never for a later one, and no cycle of waits
-//! forms. The stop of the run ends every wait.
+//! by the other agent, and also on top of the early work the other agent
+//! kept while it waits for its base; the agent that begins the piece keeps
+//! it and the piece is never cut. When its worker ends, the agent waits on
+//! the condvar until every piece the piece is built on is Joined or closed.
+//! No two waits can hold each other: the base of a piece is fixed when it
+//! starts — the piece the other agent was writing then, and the entries of
+//! its line then — and every piece of a base was started before the piece
+//! itself, since the other agent's writing and its line were there before
+//! the start. A piece that is begun on top of a waiting piece still waits
+//! only for pieces that were started before it: the piece the other agent
+//! waits on is Writing with it then, so it is in the base, and it was
+//! started before the start on top of the wait. A piece of a base that
+//! fails is written again at once by the agent that is free, and that write
+//! waits for no early write: it is a normal write of a Ready piece, so the
+//! waits still follow the order in which pieces were started. A wait ends
+//! when its piece is Joined or closed, and joins run the whole time: the
+//! waiting thread holds no lock, and the join thread waits for no agent's
+//! wait but the busy rules, which follow the same start order. So the waits
+//! follow the order in which pieces were started: a piece waits only for
+//! earlier pieces, never for a later one, and no cycle of waits forms. The
+//! stop of the run ends every wait.
 //!
 //! The join thread takes the parts of [`join_parts`] — the longest start of
 //! every line whose agent is not busy, the lower first id first — and turns
@@ -357,6 +365,14 @@ struct Shared {
     /// joins to run to make progress, so the join thread does not hold a
     /// join on `join_waits` while any agent is here.
     early_waiting: [bool; 2],
+    /// Per agent: the tip its early work kept, under `refs/early/<id>` in
+    /// its copy, while it waits for its base in an early write; None
+    /// otherwise. A free agent may begin a piece on top of it.
+    early_tip: [Option<String>; 2],
+    /// Per agent: the base of the early write it has now — the pieces the
+    /// piece is built on — empty when no early write runs. A piece of a
+    /// base that fails is written again at once by the agent that is free.
+    early_base: [Vec<usize>; 2],
     /// Per agent: the count of a single-part join that ended Red while the
     /// agent was writing another piece or its line had more entries; 0 when
     /// no count is held.
@@ -409,6 +425,8 @@ impl Shared {
             busy: [false, false],
             writing: [false, false],
             early_waiting: [false, false],
+            early_tip: [None, None],
+            early_base: [Vec::new(), Vec::new()],
             held: [0, 0],
             ahead_done: [Vec::new(), Vec::new()],
             ahead_now: [None, None],
@@ -484,11 +502,14 @@ enum Step {
     /// An early write: the agent began a Ready piece for real and keeps it.
     /// `base` is what the piece is built on — the piece the other agent was
     /// writing and the entries of its line that were not joined yet, when
-    /// the early write started.
+    /// the early write started. `from` is the tip the early work of the
+    /// other agent kept, when the other agent waits for its base: the piece
+    /// is begun on top of it; None otherwise.
     Early {
         id: usize,
         task: Task,
         base: Vec<usize>,
+        from: Option<String>,
     },
 }
 
@@ -813,10 +834,28 @@ fn ahead_piece(st: &Shared, agent: Agent, worker: &dyn Worker) -> Option<(usize,
         return None;
     }
     let other = agent.other();
-    // Start only when the other agent is writing and no longer busy: busy
-    // is lifted when the update of its line has ended, and before that its
-    // copy can be in the middle of a rebase.
-    if !st.writing[other.index()] || st.busy[other.index()] {
+    // While a piece of the base of the other agent's early write is Ready,
+    // begin nothing: that piece has nobody to write it but this agent, and
+    // the retry of it comes first.
+    if st
+        .early_base[other.index()]
+        .iter()
+        .any(|&t| st.board.state(t) == State::Ready)
+    {
+        return None;
+    }
+    // Start when the other agent is writing and no longer busy: busy is
+    // lifted when the update of its line has ended, and before that its
+    // copy can be in the middle of a rebase. Also when the other agent
+    // waits for its base with its early work kept (early_tip): the piece
+    // is begun on top of what it kept — only in form a, only when the
+    // worker writes early, and never the piece the other agent writes.
+    let writing = st.writing[other.index()] && !st.busy[other.index()];
+    let waiting = st.early_waiting[other.index()] && st.early_tip[other.index()].is_some();
+    if !writing && !waiting {
+        return None;
+    }
+    if waiting && !worker.writes_early() {
         return None;
     }
     // A need is done when the piece is closed, or the other agent is
@@ -834,7 +873,11 @@ fn ahead_piece(st: &Shared, agent: Agent, worker: &dyn Worker) -> Option<(usize,
     }) {
         return Some((t, false));
     }
-    // b) When there is none, the piece the other agent is writing.
+    // b) When there is none, the piece the other agent is writing — never
+    // while it waits for its base.
+    if !writing {
+        return None;
+    }
     (0..st.board.len())
         .find(|&t| {
             st.board.state(t) == State::Writing
@@ -842,6 +885,25 @@ fn ahead_piece(st: &Shared, agent: Agent, worker: &dyn Worker) -> Option<(usize,
                 && !st.ahead_done[agent.index()].contains(&t)
         })
         .map(|t| (t, true))
+}
+
+/// The piece `agent` writes again now: the lowest Ready piece that is in
+/// the base of the early write `other` has now, when `other` has no entry
+/// on its line yet and `next` gives `agent` Wait. None otherwise. While
+/// `entries[other]` is not empty, what that piece needs is not joined yet:
+/// wait for it. A piece of a base that fails is written again at once by
+/// the agent that is free, and this write waits for no early write.
+fn retry_piece(st: &Shared, agent: Agent) -> Option<usize> {
+    if st.board.next(agent) != Order::Wait {
+        return None;
+    }
+    let other = agent.other();
+    if !st.entries[other.index()].is_empty() {
+        return None;
+    }
+    (0..st.board.len()).find(|&t| {
+        st.board.state(t) == State::Ready && st.early_base[other.index()].contains(&t)
+    })
 }
 
 /// True when the work-ahead wait on piece `id` ends. `same` is when the
@@ -895,6 +957,22 @@ fn agent_thread<E>(
                 }
                 match st.board.next(agent) {
                     Order::Wait => {
+                        // A piece of the base of the other agent's early
+                        // write failed: write it again at once, as a normal
+                        // write. This write waits for no early write.
+                        if let Some(id) = retry_piece(&st, agent) {
+                            st.board
+                                .start_early(agent, id)
+                                .expect("retry_piece chose a Ready piece");
+                            st.running += 1;
+                            st.busy[agent.index()] = true;
+                            st.writing[agent.index()] = true;
+                            cv.notify_all();
+                            break Step::Write {
+                                id,
+                                task: st.board.task(id).clone(),
+                            };
+                        }
                         // This agent can work ahead on the next piece — a
                         // piece nobody has started that it cannot take now,
                         // or, when there is none, the piece the other agent
@@ -924,11 +1002,24 @@ fn agent_thread<E>(
                                         .iter()
                                         .map(|(t, _)| *t),
                                 );
+                                // The tip the early work of the other agent
+                                // kept, when it waits for its base: the piece
+                                // is begun on top of it. Read under the lock.
+                                let from = if st.early_waiting[other.index()] {
+                                    st.early_tip[other.index()].clone()
+                                } else {
+                                    None
+                                };
+                                // The base of this early write: a piece of it
+                                // that fails is written again at once by the
+                                // agent that is free.
+                                st.early_base[agent.index()] = base.clone();
                                 cv.notify_all();
                                 break Step::Early {
                                     id,
                                     task: st.board.task(id).clone(),
                                     base,
+                                    from,
                                 };
                             }
                             st.ahead_now[agent.index()] = Some(id);
@@ -947,6 +1038,7 @@ fn agent_thread<E>(
                                 st.stop.is_none()
                                     && !st.over()
                                     && st.board.next(agent) == Order::Wait
+                                    && retry_piece(st, agent).is_none()
                                     && ahead_piece(st, agent, worker).is_none()
                             })
                             .expect("a thread panicked while holding the lock");
@@ -1358,7 +1450,12 @@ fn agent_thread<E>(
                     cv.notify_all();
                 });
             }
-            Step::Early { id, task, base } => {
+            Step::Early {
+                id,
+                task,
+                base,
+                from,
+            } => {
                 // The early write: peek puts in the copy what the other
                 // agent has now, the worker writes the piece there, and keep
                 // saves its commits under refs/early/<id>. Then the agent
@@ -1378,7 +1475,7 @@ fn agent_thread<E>(
                     joined: Vec::new(),
                 });
                 let (outcome, write_seconds, wait_seconds) =
-                    early_write(agent, hands, worker, &task, id, &base, lock, cv);
+                    early_write(agent, hands, worker, &task, id, &base, from.as_deref(), lock, cv);
                 // The landing of the record: clean, settled or retried.
                 let land = match &outcome {
                     EarlyOutcome::Ok { land, .. } => Some(*land),
@@ -1390,6 +1487,7 @@ fn agent_thread<E>(
                     st.running -= 1;
                     st.busy[agent.index()] = false;
                     st.writing[agent.index()] = false;
+                    st.early_base[agent.index()] = Vec::new();
                     match outcome {
                         EarlyOutcome::Ok {
                             commits,
@@ -1571,16 +1669,17 @@ fn write_or_fix(
     }
 }
 
-/// The early write, with the lock released: peek puts in the copy what the
-/// other agent has now, the worker writes the piece there, and keep saves
-/// its commits under `refs/early/<id>`. Then the agent waits on the condvar
-/// until every piece the piece is built on is Joined or closed, brings the
-/// copy back to its line, and picks the early commits on top. Busy is up
-/// while peek runs — the other agent must not peek a copy that is changing
-/// — down while the worker writes, so the finished entries of this line can
-/// join, and up again from keep on, so no join of this line runs while the
-/// line is updated and the pick changes the copy. Returns the outcome and
-/// the seconds of the write and of the wait for the base.
+/// The early write, with the lock released: peek — or peek_at on top of
+/// what the other agent kept, when `from` is Some — puts in the copy what
+/// the other agent has now, the worker writes the piece there, and keep
+/// saves its commits under `refs/early/<id>`. Then the agent waits on the
+/// condvar until every piece the piece is built on is Joined or closed,
+/// brings the copy back to its line, and picks the early commits on top.
+/// Busy is up while peek runs — the other agent must not peek a copy that
+/// is changing — down while the worker writes, so the finished entries of
+/// this line can join, and up again from keep on, so no join of this line
+/// runs while the line is updated and the pick changes the copy. Returns
+/// the outcome and the seconds of the write and of the wait for the base.
 #[allow(clippy::too_many_arguments)]
 fn early_write(
     agent: Agent,
@@ -1589,6 +1688,7 @@ fn early_write(
     task: &Task,
     id: usize,
     base: &[usize],
+    from: Option<&str>,
     lock: &Mutex<Shared>,
     cv: &Condvar,
 ) -> EarlyWriteResult {
@@ -1598,7 +1698,11 @@ fn early_write(
     if let Some(gate) = hands.early_gate() {
         gate.wait();
     }
-    let peeked = match hands.peek(agent) {
+    let peeked = match from {
+        Some(commit) => hands.peek_at(agent, commit),
+        None => hands.peek(agent),
+    };
+    let peeked = match peeked {
         Ok(p) => p,
         Err(e) => return (EarlyOutcome::Bad(format!("peek: {e}")), 0.0, 0.0),
     };
@@ -1660,6 +1764,9 @@ fn early_write(
     let stopped = {
         let mut st = lock.lock().unwrap();
         st.early_waiting[agent.index()] = true;
+        // The tip the early work kept: a free agent may begin a piece on
+        // top of it while this wait runs.
+        st.early_tip[agent.index()] = Some(kept.tip.clone());
         cv.notify_all();
         st = cv
             .wait_while(st, |st| {
@@ -1668,6 +1775,7 @@ fn early_write(
             })
             .expect("a thread panicked while holding the lock");
         st.early_waiting[agent.index()] = false;
+        st.early_tip[agent.index()] = None;
         st.stop.is_some()
     };
     let wait_seconds = wait_started.elapsed().as_secs_f64();
