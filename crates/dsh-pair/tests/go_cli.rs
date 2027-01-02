@@ -2342,3 +2342,89 @@ fn with_the_switch_off_nothing_works_ahead_and_the_final_text_is_as_before() {
         "the piece is not in: {text}"
     );
 }
+
+/// "the two step lines go out around the frames, also in the run where it
+/// is cut": the work ahead carries one step line started and one not
+/// started — agent A, the id and the title of the piece the other agent
+/// writes — and the frames of the child sit between them; the cut run
+/// carries both lines too.
+#[test]
+fn the_two_ahead_step_lines_go_around_the_frames_also_when_cut() {
+    for (name, ahead_mode) in [("normal", None), ("cut", Some("slow"))] {
+        let t = Temp::new(&format!("ahead-step-lines-{name}"));
+        std::fs::write(t.repo().join(".dsh-pair.json"), r#"{"ahead": true}"#).unwrap();
+        let mut cmd = t.go();
+        cmd.env("FAKE_SERVE_PLAN", AHEAD_PLAN);
+        if let Some(mode) = ahead_mode {
+            cmd.env("FAKE_SERVE_AHEAD", mode);
+        }
+        let out = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "go did not end ok ({name}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines: Vec<Value> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // The two step lines of the work ahead: started first, not
+        // started after, agent A, the id and title of the piece.
+        let ahead_steps: Vec<&Value> = of_kind(&lines, "step")
+            .into_iter()
+            .filter(|s| s["step"] == "ahead")
+            .collect();
+        assert_eq!(
+            ahead_steps.len(),
+            2,
+            "not the two ahead step lines ({name}): {lines:?}"
+        );
+        assert_eq!(
+            ahead_steps[0]["started"],
+            json!(true),
+            "the first ahead line does not open ({name}): {ahead_steps:?}"
+        );
+        assert_eq!(
+            ahead_steps[1]["started"],
+            json!(false),
+            "the second ahead line does not close ({name}): {ahead_steps:?}"
+        );
+        for s in &ahead_steps {
+            assert_eq!(s["agent"], json!("A"), "not agent A ({name}): {s}");
+            assert_eq!(s["task"], json!(0), "not the piece id ({name}): {s}");
+            assert_eq!(s["title"], json!("one"), "not the piece title ({name}): {s}");
+        }
+        let at = |want: &Value| {
+            lines
+                .iter()
+                .position(|l| std::ptr::eq(l, want))
+                .unwrap()
+        };
+        let start_at = at(ahead_steps[0]);
+        let end_at = at(ahead_steps[1]);
+        assert!(start_at < end_at, "the lines are out of order ({name})");
+        if name == "normal" {
+            // The frames of the child sit between the two lines.
+            let frames: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| {
+                    kind(l) == "frame" && l["agent"] == json!("A") && l["task"] == json!(0)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            assert!(!frames.is_empty(), "no frame of the work ahead ({name})");
+            assert!(
+                frames.iter().all(|i| *i > start_at && *i < end_at),
+                "the frames are not between the two lines ({name}): {start_at} {end_at} {frames:?}"
+            );
+        }
+    }
+}

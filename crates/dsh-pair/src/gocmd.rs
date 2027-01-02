@@ -1613,7 +1613,9 @@ impl Worker for ServeWorker {
     /// answered "rejected" at once — never asked on the wire, whose answer
     /// would wait in the queue for the next real request — and the ask goes
     /// out on no frame; every other frame goes out like the frames of a
-    /// piece, with the id of the piece the other agent writes.
+    /// piece, with the id of the piece the other agent writes. Two step
+    /// lines with the word "ahead" go out around the frames — started
+    /// before, not started after, also when the step is cut or fails.
     fn ahead(
         &self,
         agent: Agent,
@@ -1642,6 +1644,19 @@ impl Worker for ServeWorker {
             stop: Some(Arc::clone(stop)),
         };
         let word = word(agent);
+        // The work ahead is a step on the wire like the others, with the
+        // word "ahead": the agent is the free one, the id and the title
+        // those of the piece the other agent writes. It goes out here and
+        // not through pair::Event, so the times of the agents and of the
+        // pieces never count it. The end line goes out whatever the step
+        // does — done, cut or failed.
+        emit(&OutLine::Step {
+            agent: word,
+            task: task.id,
+            title: task.title.clone(),
+            step: "ahead",
+            started: true,
+        });
         let result = serve_step_in(
             &step,
             &SessionUse::New(id),
@@ -1660,6 +1675,13 @@ impl Worker for ServeWorker {
             },
             &|_| json!({"outcome": "rejected"}),
         );
+        emit(&OutLine::Step {
+            agent: word,
+            task: task.id,
+            title: task.title.clone(),
+            step: "ahead",
+            started: false,
+        });
         match result {
             Ok(answer) => Ok(Some(answer)),
             // The cut while the stop flag is up: nothing, not an Err.
