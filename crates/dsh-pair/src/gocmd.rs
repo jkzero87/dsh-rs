@@ -43,10 +43,6 @@ const PROMPT: &str = include_str!("cut_prompt.txt");
 /// whose request says to do it.
 const COVER_PROMPT: &str = include_str!("cover_prompt.txt");
 
-/// The work-ahead prompt: what the free agent does while the other agent
-/// writes a piece. [`ahead_prompt`] fills its {CARD} and {WAITING}.
-const AHEAD_PROMPT: &str = include_str!("ahead_prompt.txt");
-
 /// The go-only addition to the planner prompt: the question case. `plan`
 /// keeps its prompt as it is; only `go` carries this.
 const GO_EXTRA: &str = "\
@@ -213,7 +209,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
             changes.join(", ")
         ));
     }
-    let (file_checks, file_limit, ahead) = defaults::read_checks(repo)?;
+    let (file_checks, file_limit) = defaults::read_checks(repo)?;
     let early = defaults::read_early(repo)?;
     let file_after = defaults::read_after(repo)?;
     let limit_min = file_limit.unwrap_or(defaults::DEFAULT_LIMIT_MIN);
@@ -281,7 +277,6 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         &url_b,
         &file_checks,
         limit_min,
-        ahead,
         early,
         &approvals,
         &lefts,
@@ -786,7 +781,6 @@ fn run_phase(
     url_b: &str,
     file_checks: &[defaults::FileCheck],
     limit_min: u64,
-    ahead: bool,
     early: bool,
     approvals: &Arc<Approvals>,
     lefts: &Arc<Mutex<BTreeMap<usize, String>>>,
@@ -844,9 +838,7 @@ fn run_phase(
         pieces: Mutex::new(HashMap::new()),
         states: Arc::clone(&states),
         lefts: Arc::clone(lefts),
-        ahead,
         early,
-        ahead_same: Mutex::new(None),
     };
     let on_event = |event: &Event| {
         emit(&OutLine::Step {
@@ -896,63 +888,6 @@ fn rescue_unjoined(dir: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-
-/// The work-ahead prompt of piece `id`, in the form of its moment, from the
-/// one [`AHEAD_PROMPT`] skeleton: `same` when the piece was being written
-/// by the other agent when the work ahead started — the card is the other
-/// agent's, the pieces that wait for it are listed; false when nobody had
-/// started the piece — the card is the agent's own, the text says the other
-/// agent receives the work as the beginning of its own, and `writing` — the
-/// id of the piece the other agent writes now — is named.
-fn ahead_prompt(plan: &Plan, id: usize, same: bool, writing: Option<usize>) -> String {
-    let now = writing
-        .map(|t| plan.tasks[t].title.clone())
-        .unwrap_or_else(|| "none".to_string());
-    if same {
-        let waiting: Vec<String> = (0..plan.tasks.len())
-            .filter(|&t| plan.tasks[t].needs.contains(&id))
-            .map(|t| plan.brief(t))
-            .collect();
-        let waiting = if waiting.is_empty() {
-            "none".to_string()
-        } else {
-            waiting.join("\n\n")
-        };
-        return AHEAD_PROMPT
-            .replace("{OPEN}", OPEN_WRITING)
-            .replace("{CARD_HEAD}", "THE CARD OF THE OTHER AGENT (its orders, not yours)")
-            .replace("{CARD}", &plan.brief(id))
-            .replace("{WAITING}", &format!("PIECES THAT WAIT FOR THAT ONE\n{waiting}\n\n"))
-            .replace("{CHOOSE}", CHOOSE_WRITING);
-    }
-    AHEAD_PROMPT
-        .replace("{OPEN}", &OPEN_NEXT.replace("{now}", &now))
-        .replace("{CARD_HEAD}", "THE CARD OF THIS PIECE (your orders)")
-        .replace("{CARD}", &plan.brief(id))
-        .replace("{WAITING}", "")
-        .replace("{CHOOSE}", &CHOOSE_NEXT.replace("{now}", &now))
-}
-
-/// The opening of the work-ahead prompt when the piece was being written by
-/// the other agent: today's text.
-const OPEN_WRITING: &str = "Another agent is writing a piece of work right now, alone. You have no piece of your own. Instead of waiting, work out what will be needed next and do it ahead. The other agent does not stop for you. Whatever you have ready is used later, whole or in part, and the rest is thrown away. You can be cut at any moment without warning: only what you have committed counts.";
-
-/// The opening of the work-ahead prompt when nobody had started the piece:
-/// the other agent receives what is done as the beginning of its work.
-/// `{now}` is the title of the piece the other agent writes now.
-const OPEN_NEXT: &str = "Nobody has started this piece. The other agent will receive what you do as the beginning of its work. Do it as if it were yours, in small commits, the most certain part first, with its tests. Another agent is writing {now} right now, alone; you have no piece of your own. Whatever you have ready is used later, whole or in part, and the rest is thrown away. You can be cut at any moment without warning: only what you have committed counts.";
-
-/// The HOW TO CHOOSE bullets of the work-ahead prompt when the piece was
-/// being written by the other agent: today's text.
-const CHOOSE_WRITING: &str = "HOW TO CHOOSE\n- Look at git log and at the draft first: what is done, what the other agent does now, what is left.\n- When a piece waits for that one, start on that piece, with the names and signatures that the card promises.\n- When none waits, do a part of the other agent's piece that it will reach late and that would cost it many steps: first its tests, then the facts that it will have to search for.\n- Do not do what it is doing now: it will finish that before you.\n";
-
-/// The HOW TO CHOOSE bullets of the work-ahead prompt when nobody had
-/// started the piece: the piece is the agent's own to do, and a line that
-/// the other agent may be in the same files — which is expected, because
-/// each works in its own copy — so change every file this piece needs,
-/// leave the part of {now} as it is, and use the names and signatures its
-/// card gives. `{now}` names the piece the other agent writes now.
-const CHOOSE_NEXT: &str = "HOW TO CHOOSE\n- Look at git log and at the draft first: what is done, what the other agent does now, what is left.\n- The other agent is writing {now} right now, and it may be in the same files as this piece. That is expected: you work in your own copy, so change every file that this piece needs. Leave the part that belongs to {now} as it is, and use the names and signatures that it will leave, as your card gives them.\n";
 
 pub fn build_final_text(
     plan: &crate::plan::Plan,
@@ -1134,57 +1069,6 @@ pub fn build_final_text(
         })
         .collect();
     parts.extend(early_lines);
-    // One line per record of the work ahead, after the lines of the
-    // pieces: the agent, the title of the piece, the time, how it ended —
-    // ready, cut, nothing, failed with its reason — the subjects of the
-    // commits Kept saved, and what the writer of the piece did with it:
-    // used all, part, nothing or not said; "not delivered" when the work
-    // ahead was on a piece that was being written at the same time;
-    // "nothing kept" when the work ahead kept nothing. No line when the
-    // list is empty.
-    let ahead_lines: Vec<String> = summary
-        .ahead
-        .iter()
-        .map(|rec| {
-            let end = match &rec.end {
-                crate::pair::AheadEnd::Ready(_) => "ready".to_string(),
-                crate::pair::AheadEnd::Cut(_) => "cut".to_string(),
-                crate::pair::AheadEnd::Nothing => "nothing".to_string(),
-                crate::pair::AheadEnd::Failed(why) => format!("failed: {why}"),
-            };
-            let mut line = format!(
-                "- {}: {}, {}, {}",
-                word(rec.agent),
-                plan.tasks[rec.id].title,
-                piece_time_text(rec.seconds),
-                end
-            );
-            if let Some(kept) = &rec.kept
-                && !kept.subjects.is_empty()
-            {
-                line.push_str(&format!(", commits: {}", kept.subjects.join(", ")));
-            }
-            let used = if rec.same {
-                "not delivered".to_string()
-            } else if rec.kept.is_none() {
-                // The work ahead kept nothing: there is nothing it could be
-                // used for, so the line says so instead of "used: not said".
-                "nothing kept".to_string()
-            } else {
-                match summary
-                    .ahead_used
-                    .iter()
-                    .find(|(t, _)| *t == rec.id)
-                {
-                    Some((_, word)) => format!("used: {word}"),
-                    None => "used: not said".to_string(),
-                }
-            };
-            line.push_str(&format!(", {used}"));
-            line
-        })
-        .collect();
-    parts.extend(ahead_lines);
     parts.push(why);
     let mut text = parts.join("\n");
     // When the second coverage check still finds missing parts, the final
@@ -1496,18 +1380,10 @@ struct ServeWorker {
     /// What the pieces left undone, by task id: the text of the LEFT lines
     /// of the Ok answers of the writes and fixes.
     lefts: Arc<Mutex<BTreeMap<usize, String>>>,
-    /// The "ahead" switch of `.dsh-pair.json`: when on, a free agent works
-    /// ahead ([`Worker::works_ahead`]).
-    ahead: bool,
-    /// The "early" switch of `.dsh-pair.json`: when on with "ahead", a free
-    /// agent begins the next piece on top of the unfinished work of the
-    /// other ([`Worker::writes_early`]).
+    /// The "early" switch of `.dsh-pair.json`: when on, a free agent begins
+    /// the next piece on top of the unfinished work of the other
+    /// ([`Worker::writes_early`]).
     early: bool,
-    /// The piece of the work ahead that runs now — its id and whether the
-    /// piece was being written when the work ahead started — recorded by
-    /// [`ServeWorker::ahead`] and read by [`ServeWorker::write`]: the
-    /// write of a worked-ahead piece carries the DONE AHEAD block.
-    ahead_same: Mutex<Option<(usize, bool)>>,
 }
 
 impl ServeWorker {
@@ -1703,20 +1579,13 @@ impl Worker for ServeWorker {
         agent: Agent,
         copy: &Path,
         task: &crate::Task,
-        ahead: Option<&Kept>,
+        _ahead: Option<&Kept>,
     ) -> Result<String, String> {
         // Before the step: the task is taken with its files, and the head
         // of the copy is kept for the changes since it.
         self.with_states(|states| states.take(agent, task.id, &task.files));
         let head = self.head(copy);
         let prompt = self.prompt_with_block(agent, write_prompt(&self.plan.brief(task.id)));
-        // The piece had a work ahead on it: the kept commits go in a block
-        // before the card, with their real start, tip and subjects. The
-        // commits are already fetched into the copy; nothing is applied.
-        let prompt = match ahead {
-            Some(kept) => format!("{}\n\n{}", done_ahead(kept), prompt),
-            None => prompt,
-        };
         match self.piece(agent, copy, task, &prompt) {
             Ok(answer) => {
                 self.record_changes(agent, task, copy, &head);
@@ -1815,109 +1684,9 @@ impl Worker for ServeWorker {
         }
     }
 
-    fn works_ahead(&self) -> bool {
-        self.ahead
-    }
-
-    /// The early write is on only when both switches are on: the free agent
-    /// works ahead and begins the next piece on top of the unfinished work.
+    /// The "early" switch of `.dsh-pair.json`, as it is.
     fn writes_early(&self) -> bool {
-        self.ahead && self.early
-    }
-
-    /// One serve step in the agent's copy, in a new session, with the same
-    /// limit, the same protected folder and the same prompt rewrite as a
-    /// piece, no nudge, and the stop flag: the step is cut as soon as `stop`
-    /// is set. The states table, the LEFT lines and the sessions of the
-    /// pieces are left alone. The approval requests of the child are
-    /// answered "rejected" at once — never asked on the wire, whose answer
-    /// would wait in the queue for the next real request — and the ask goes
-    /// out on no frame; every other frame goes out like the frames of a
-    /// piece, with the id of the piece the other agent writes. Two step
-    /// lines with the word "ahead" go out around the frames — started
-    /// before, not started after, also when the step is cut or fails.
-    fn ahead(
-        &self,
-        agent: Agent,
-        copy: &Path,
-        task: &crate::Task,
-        stop: &Arc<AtomicBool>,
-    ) -> Result<Option<String>, String> {
-        // The form of the prompt: the piece the other agent is writing now,
-        // when it is being written — the same moment as the work ahead —
-        // and none otherwise. The record lets the write of the piece know
-        // which form ran on it.
-        let writing = self.with_states(|states| states.writing_task(agent));
-        let same = writing == Some(task.id);
-        *self.ahead_same.lock().unwrap_or_else(|p| p.into_inner()) = Some((task.id, same));
-        let prompt = prompt_in_copy(
-            &ahead_prompt(&self.plan, task.id, same, writing),
-            &self.repo,
-            copy,
-            &self.user_home,
-        );
-        let id = new_session_id()?;
-        let step = ServeStep {
-            bin: self.bin.clone(),
-            cwd: copy.to_path_buf(),
-            url: self.urls[agent.index()].clone(),
-            sessions_dir: self.sessions.clone(),
-            limit: self.limit,
-            // The serve child must never write in the original repo.
-            protected: Some(self.repo.clone()),
-            // The work ahead carries no nudge.
-            nudge: None,
-            // The cut: the step ends its child as soon as the wait ends.
-            stop: Some(Arc::clone(stop)),
-        };
-        let word = word(agent);
-        // The work ahead is a step on the wire like the others, with the
-        // word "ahead": the agent is the free one, the id and the title
-        // those of the piece the other agent writes. It goes out here and
-        // not through pair::Event, so the times of the agents and of the
-        // pieces never count it. The end line goes out whatever the step
-        // does — done, cut or failed.
-        emit(&OutLine::Step {
-            agent: word,
-            task: task.id,
-            title: task.title.clone(),
-            step: "ahead",
-            started: true,
-            early: false,
-        });
-        let result = serve_step_in(
-            &step,
-            &SessionUse::New(id),
-            &prompt,
-            &|_, _, frame| {
-                // The approval request never goes to the window: it is
-                // answered rejected at once, below.
-                if frame.get("method").and_then(Value::as_str) == Some("approval/request") {
-                    return;
-                }
-                emit(&OutLine::Frame {
-                    agent: word,
-                    task: Some(task.id),
-                    frame: frame.clone(),
-                });
-            },
-            &|_| json!({"outcome": "rejected"}),
-        );
-        emit(&OutLine::Step {
-            agent: word,
-            task: task.id,
-            title: task.title.clone(),
-            step: "ahead",
-            started: false,
-            early: false,
-        });
-        *self.ahead_same.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        match result {
-            Ok(answer) => Ok(Some(answer)),
-            // The cut while the stop flag is up: nothing, not an Err.
-            Err(why) if why.starts_with("cut: ") && stop.load(Ordering::SeqCst) => Ok(None),
-            Err(why) => Err(why),
-        }
+        self.early
     }
 
     /// The settle of an early write: the session of the piece — the one
@@ -1982,22 +1751,6 @@ impl Worker for ServeWorker {
         self.record_left(task.id, &answer);
         Ok(answer)
     }
-}
-
-/// The DONE AHEAD block of a write whose piece the other agent worked ahead
-/// on: the kept commits, with their real start, tip and subjects, before
-/// the card.
-fn done_ahead(kept: &Kept) -> String {
-    format!(
-        "DONE AHEAD\nWhile it waited, the other agent began this piece, from an unfinished copy of your code. It is a draft: nobody has checked it. Its commits are {}..{}:\n{}\nLook at it first: git diff {} {}. When it follows your card, take it with git cherry-pick {}..{}, check it against the card line by line, correct it, and run its tests. Take only a part when only a part is right, and nothing when it is wrong: your card decides, not the draft. End your answer with one line: AHEAD: all, AHEAD: part, or AHEAD: nothing, and a few words why.",
-        kept.start,
-        kept.tip,
-        kept.subjects.join("\n"),
-        kept.start,
-        kept.tip,
-        kept.start,
-        kept.tip
-    )
 }
 
 /// The block before the card of an early write: the pieces the piece is
@@ -2231,98 +1984,6 @@ fn connect(target: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The work-ahead prompt of the two forms: form b — the piece was being
-    /// written — carries the brief of the other agent under THE CARD OF THE
-    /// OTHER AGENT and the briefs of the tasks that need that piece under
-    /// PIECES THAT WAIT FOR THAT ONE, "none" when no task waits; form a —
-    /// nobody had started the piece — carries the agent's own brief under
-    /// THE CARD OF THIS PIECE, names the piece the other agent writes, and
-    /// has no waiting section and no AHEAD.md.
-    #[test]
-    fn the_ahead_prompt_carries_the_card_and_the_waiting_briefs() {
-        let plan = Plan::parse(
-            r#"{"goal":"ship","tasks":[
-                {"title":"one","request":"r one","files":["a.txt"],"minutes":1,"review":false,"gives":"gives one"},
-                {"title":"two","request":"r two","files":["b.txt"],"minutes":1,"review":false,"needs":[0]},
-                {"title":"three","request":"r three","files":["c.txt"],"minutes":1,"review":false}
-            ]}"#,
-        )
-        .unwrap();
-        // Form b: the piece the other agent writes is `two`.
-        let prompt = ahead_prompt(&plan, 0, true, Some(1));
-        assert!(
-            prompt.contains(
-                "THE CARD OF THE OTHER AGENT (its orders, not yours)\nGOAL OF THE WHOLE PLAN\nship"
-            ),
-            "the card is not the brief: {prompt}"
-        );
-        assert!(prompt.contains("YOUR TASK: one\nr one"), "the card: {prompt}");
-        let waiting = prompt
-            .split_once("PIECES THAT WAIT FOR THAT ONE\n")
-            .and_then(|(_, rest)| rest.split_once("\n\nHOW TO CHOOSE"))
-            .map(|(waiting, _)| waiting)
-            .unwrap_or_else(|| panic!("no WAITING section: {prompt}"));
-        // Task two needs piece 0: its brief is listed; task three does not.
-        assert!(
-            waiting.contains("YOUR TASK: two\nr two"),
-            "the waiting task is not listed: {waiting}"
-        );
-        assert!(
-            !waiting.contains("YOUR TASK: three"),
-            "a task that does not wait is listed: {waiting}"
-        );
-        // No task waits for piece 2: the word "none".
-        let prompt = ahead_prompt(&plan, 2, true, None);
-        assert!(
-            prompt.contains("PIECES THAT WAIT FOR THAT ONE\nnone\n"),
-            "no waiting piece says none: {prompt}"
-        );
-        // Form a: the piece nobody had started is `three`, and the other
-        // agent writes `two` now.
-        let prompt = ahead_prompt(&plan, 2, false, Some(1));
-        assert!(
-            prompt.starts_with(
-                "Nobody has started this piece. The other agent will receive what you do as the beginning of its work."
-            ),
-            "form a does not open with its text: {prompt}"
-        );
-        assert!(
-            prompt.contains(
-                "THE CARD OF THIS PIECE (your orders)\nGOAL OF THE WHOLE PLAN\nship"
-            ),
-            "form a does not carry the agent's own card: {prompt}"
-        );
-        assert!(prompt.contains("YOUR TASK: three\nr three"), "form a card: {prompt}");
-        assert!(
-            prompt.contains("The other agent is writing two right now"),
-            "form a does not name the piece being written: {prompt}"
-        );
-        // The bullet on the files of the piece being written: names the
-        // piece, and the old prohibition on its files is in no form.
-        assert!(
-            prompt.contains(
-                "- The other agent is writing two right now, and it may be in the same files as this piece. That is expected: you work in your own copy, so change every file that this piece needs. Leave the part that belongs to two as it is, and use the names and signatures that it will leave, as your card gives them.\n"
-            ),
-            "form a lacks the new bullet with the title of the piece being written: {prompt}"
-        );
-        assert!(
-            !prompt.to_lowercase().contains("never of its files"),
-            "the old prohibition on the files is still in the prompt: {prompt}"
-        );
-        assert!(
-            !prompt.contains("PIECES THAT WAIT FOR THAT ONE"),
-            "form a carries a waiting section: {prompt}"
-        );
-        assert!(
-            !prompt.contains("AHEAD.md"),
-            "form a carries the AHEAD.md line: {prompt}"
-        );
-        assert!(
-            !ahead_prompt(&plan, 0, true, None).contains("AHEAD.md"),
-            "form b carries the AHEAD.md line"
-        );
-    }
 
     /// The block before the card of an early write: the pieces below, one
     /// "- title" line each, and the rules of the unfinished copy, as they

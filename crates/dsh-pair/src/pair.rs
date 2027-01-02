@@ -68,7 +68,6 @@
 //! only when nothing else can start.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -80,17 +79,15 @@ use crate::{Agent, Board, Join, Order, State, Task};
 /// them with the lock released. The Ok value of a write or a fix is the
 /// agent's answer text for that step, empty when there is none.
 pub trait Worker: Sync {
-    /// Writes the task in the agent's copy. `ahead` is what the other agent
-    /// kept of its work ahead on this piece — its commits are fetched into
-    /// the copy, nothing applied — None when there was none.
+    /// Writes the task in the agent's copy. The loop calls it with `ahead`
+    /// None always.
     fn write(&self, agent: Agent, copy: &Path, task: &Task, ahead: Option<&Kept>)
         -> Result<String, String>;
 
     /// Writes the task early: the agent begins the piece on top of the
     /// unfinished work of the other agent. `base` are the pieces the piece
     /// is built on, in the order the plan gives them. The default body is
-    /// the write with nothing ahead: a worker that does not write early
-    /// keeps the work ahead as it is.
+    /// the write with `ahead` None.
     fn write_early(&self, agent: Agent, copy: &Path, task: &Task, _base: &[usize]) -> Result<String, String> {
         self.write(agent, copy, task, None)
     }
@@ -109,26 +106,11 @@ pub trait Worker: Sync {
     /// join left.
     fn fix(&self, agent: Agent, copy: &Path, task: &Task, report: &str) -> Result<String, String>;
 
-    /// True when the agent can work ahead on the piece the other agent is
-    /// writing while it has no order of its own.
-    fn works_ahead(&self) -> bool {
-        false
-    }
-
-    /// Works ahead on `task`, the piece the other agent is writing, in the
-    /// agent's own copy, while this agent waits. `stop` is set as soon as
-    /// the wait ends: this agent gets an order, the run ends or stops, or
-    /// the other agent is no longer writing that piece. Return soon after
-    /// `stop` is set. Some(text) is what was done ahead; None is nothing.
-    fn ahead(&self, _agent: Agent, _copy: &Path, _task: &Task, _stop: &Arc<AtomicBool>) -> Result<Option<String>, String> {
-        Ok(None)
-    }
-
     /// True when the agent that begins a piece keeps it: a free agent may
     /// start for real a Ready piece that shares files with the open work of
     /// the other agent, when all its needs are done or are being written by
     /// the other; the piece is then Writing with this writer, as any write,
-    /// and it is never cut. False by default: the work ahead stays as it is.
+    /// and it is never cut. False by default: a free agent waits.
     fn writes_early(&self) -> bool {
         false
     }
@@ -197,42 +179,6 @@ pub struct Event {
     pub joined: Vec<usize>,
 }
 
-/// How one call of [`Worker::ahead`] ended.
-#[derive(Debug, Clone)]
-pub enum AheadEnd {
-    /// The call returned Some(text) before stop was set.
-    Ready(Option<String>),
-    /// Stop was set before the call returned; Some(text) keeps its text,
-    /// because a half-done thing can still be useful.
-    Cut(Option<String>),
-    /// The call returned None before stop was set.
-    Nothing,
-    /// The call returned Err.
-    Failed(String),
-}
-
-/// One call of [`Worker::ahead`]: the agent, the id of the piece it worked
-/// ahead on, the seconds it took, how it ended, and what the hands saved
-/// of the work.
-#[derive(Debug, Clone)]
-pub struct AheadRecord {
-    /// The agent that worked ahead.
-    pub agent: Agent,
-    /// The id of the piece it worked ahead on.
-    pub id: usize,
-    /// The seconds the call took.
-    pub seconds: f64,
-    /// How the call ended.
-    pub end: AheadEnd,
-    /// What [`Hands::keep`] saved under `refs/ahead/<id>`; None when the
-    /// work ahead changed nothing, or peek or keep failed.
-    pub kept: Option<Kept>,
-    /// True when the piece was being written by the other agent when the
-    /// work ahead started: the work was done at the same time, never handed
-    /// over. False when nobody had started the piece.
-    pub same: bool,
-}
-
 /// How an early write landed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Land {
@@ -284,17 +230,9 @@ pub struct Summary {
     /// the task and the seconds of its write, review and fix steps. None
     /// for a task that never started.
     pub pieces: Vec<Option<PieceTime>>,
-    /// One record for each call of [`Worker::ahead`], in the order the calls
-    /// ended. Empty when no agent works ahead.
-    pub ahead: Vec<AheadRecord>,
     /// One record for each early write, in the order the early writes
     /// landed. Empty when no agent writes early.
     pub early: Vec<EarlyRecord>,
-    /// The id and the word of the answer for each piece that was written
-    /// after a work ahead on it and whose answer ends with an `AHEAD:`
-    /// line: the word after it — "all", "part" or "nothing" — in piece
-    /// order. A piece whose answer says no such line is not here.
-    pub ahead_used: Vec<(usize, String)>,
     /// What each check of the run ended with, in the order pair::run got
     /// them: the state of its last run in a join — passed or failed — or,
     /// when no join ever ran it, not needed. A check that passed at the
@@ -377,26 +315,14 @@ struct Shared {
     /// agent was writing another piece or its line had more entries; 0 when
     /// no count is held.
     held: [usize; 2],
-    /// Per agent: the ids of the pieces it has worked ahead on already.
-    /// Working ahead happens once per piece.
-    ahead_done: [Vec<usize>; 2],
-    /// Per agent: the piece it is working ahead on now, None when no work
-    /// ahead runs. The writer of a piece waits on the condvar while the
-    /// other agent works ahead on that piece.
-    ahead_now: [Option<usize>; 2],
-    /// Per agent: the pieces whose work ahead ended — the id and what keep
-    /// saved, None when it failed or kept nothing. The writer of a piece
-    /// reads its entry when the work ahead on it has ended.
-    ahead_kept: [Vec<(usize, Option<Kept>)>; 2],
+    /// Per agent: the ids of the pieces it has begun as an early write
+    /// already. An early write happens once per piece.
+    early_done: [Vec<usize>; 2],
     /// Per task: how many times its worker failed.
     fails: Vec<usize>,
     /// The pieces closed with nothing to change: (id, the answer as one
     /// line), pushed as each piece closes. run() sorts it into board order.
     no_change: Vec<(usize, Option<String>)>,
-    /// The id and the word of the answer for each piece written after a
-    /// work ahead on it whose answer ends with an `AHEAD:` line: pushed as
-    /// each such write ends.
-    ahead_used: Vec<(usize, String)>,
     /// Per task: the report a fix starts from, left by a review or a join.
     reports: Vec<Option<String>>,
     /// How many threads are in a step now.
@@ -428,12 +354,9 @@ impl Shared {
             early_tip: [None, None],
             early_base: [Vec::new(), Vec::new()],
             held: [0, 0],
-            ahead_done: [Vec::new(), Vec::new()],
-            ahead_now: [None, None],
-            ahead_kept: [Vec::new(), Vec::new()],
+            early_done: [Vec::new(), Vec::new()],
             fails: vec![0; n],
             no_change: Vec::new(),
-            ahead_used: Vec::new(),
             reports: vec![None; n],
             running: 0,
             stop: None,
@@ -490,15 +413,6 @@ enum Step {
         /// The tip the reviewer's copy started from, for a reset.
         own_tip: Option<String>,
     },
-    /// Work ahead on the piece the other agent is writing. Not a step: it
-    /// counts in nothing and never holds a join. `same` is when the piece
-    /// was being written by the other agent when the work ahead started;
-    /// false when nobody had started it.
-    Ahead {
-        id: usize,
-        task: Task,
-        same: bool,
-    },
     /// An early write: the agent began a Ready piece for real and keeps it.
     /// `base` is what the piece is built on — the piece the other agent was
     /// writing and the entries of its line that were not joined yet, when
@@ -517,13 +431,11 @@ enum Step {
 enum Outcome {
     /// The worker committed, or a fix answered and left nothing to change:
     /// the new tip and what the commits touched — no files and head at the
-    /// start commit for a fix with no commit. `answer` is the whole answer
-    /// of the worker.
+    /// start commit for a fix with no commit.
     Ok {
         commits: usize,
         files: Vec<String>,
         head: String,
-        answer: String,
     },
     /// A write that ended well with a clean copy and no commit: the piece
     /// has nothing to change. Carries the whole answer of the worker.
@@ -723,22 +635,18 @@ pub fn run(
             on_event(event);
         }
     };
-    // The records of the work-ahead calls, one per call, in the order the
-    // calls ended.
-    let ahead = Mutex::new(Vec::new());
     // The records of the early writes, one per early write, in the order
     // the early writes landed.
     let early = Mutex::new(Vec::new());
     thread::scope(|s| {
-        s.spawn(|| agent_thread(Agent::A, hands, worker, &lock, &cv, &record, &ahead, &early));
-        s.spawn(|| agent_thread(Agent::B, hands, worker, &lock, &cv, &record, &ahead, &early));
+        s.spawn(|| agent_thread(Agent::A, hands, worker, &lock, &cv, &record, &early));
+        s.spawn(|| agent_thread(Agent::B, hands, worker, &lock, &cv, &record, &early));
         s.spawn(|| join_thread(hands, checks, limit, &lock, &cv, &record));
     });
     let (times, pieces) = {
         let timer = timer.lock().unwrap();
         (timer.finish(), timer.pieces())
     };
-    let ahead = ahead.into_inner().expect("no thread is left to push a record");
     let early = early.into_inner().expect("no thread is left to push a record");
     // The scope joined all threads: the lock is free and no thread holds it.
     let Shared {
@@ -750,7 +658,6 @@ pub fn run(
         check_fails,
         check_last,
         mut no_change,
-        ahead_used,
         ..
     } = lock.into_inner().expect("no thread is left to hold the lock");
     // The pieces closed with nothing to change, in board order.
@@ -779,9 +686,7 @@ pub fn run(
         fixes,
         times,
         pieces,
-        ahead,
         early,
-        ahead_used,
         checks,
         set_aside,
         no_change,
@@ -820,17 +725,14 @@ fn join_waits_shared(st: &Shared) -> bool {
     st.board.join_waits() && !st.early_waiting[0] && !st.early_waiting[1]
 }
 
-/// The piece this agent works ahead on now, with whether the piece was
-/// being written by the other agent when the work ahead started (`same`),
-/// when this agent can work ahead and has no order of its own; None
-/// otherwise. In this order: the first piece in board order that nobody
-/// has started, that this agent cannot take now — every Ready piece is one,
-/// since `next` gave this agent Wait — and whose needs are all done or
-/// being written by the other agent; when there is none, the piece the
-/// other agent is writing. Once per piece: the ids worked ahead on already
-/// are in `ahead_done`.
-fn ahead_piece(st: &Shared, agent: Agent, worker: &dyn Worker) -> Option<(usize, bool)> {
-    if !worker.works_ahead() || st.board.next(agent) != Order::Wait {
+/// The Ready piece this agent begins now as an early write, when the worker
+/// writes early and this agent has no order of its own; None otherwise. In
+/// this order: the first piece in board order that nobody has started, that
+/// this agent cannot take now — every Ready piece is one, since `next` gave
+/// this agent Wait — and whose needs are all done or being written by the
+/// other agent. Once per piece: the ids begun already are in `early_done`.
+fn early_piece(st: &Shared, agent: Agent, worker: &dyn Worker) -> Option<usize> {
+    if !worker.writes_early() || st.board.next(agent) != Order::Wait {
         return None;
     }
     let other = agent.other();
@@ -848,14 +750,10 @@ fn ahead_piece(st: &Shared, agent: Agent, worker: &dyn Worker) -> Option<(usize,
     // lifted when the update of its line has ended, and before that its
     // copy can be in the middle of a rebase. Also when the other agent
     // waits for its base with its early work kept (early_tip): the piece
-    // is begun on top of what it kept — only in form a, only when the
-    // worker writes early, and never the piece the other agent writes.
+    // is begun on top of what it kept.
     let writing = st.writing[other.index()] && !st.busy[other.index()];
     let waiting = st.early_waiting[other.index()] && st.early_tip[other.index()].is_some();
     if !writing && !waiting {
-        return None;
-    }
-    if waiting && !worker.writes_early() {
         return None;
     }
     // A need is done when the piece is closed, or the other agent is
@@ -864,27 +762,13 @@ fn ahead_piece(st: &Shared, agent: Agent, worker: &dyn Worker) -> Option<(usize,
         matches!(st.board.state(*n), State::Joined | State::NoChange)
             || (st.board.state(*n) == State::Writing && st.board.writer(*n) == Some(other))
     };
-    // a) A piece nobody has started whose needs are all done or being
+    // The piece nobody has started whose needs are all done or being
     // written by the other agent.
-    if let Some(t) = (0..st.board.len()).find(|&t| {
+    (0..st.board.len()).find(|&t| {
         st.board.state(t) == State::Ready
-            && !st.ahead_done[agent.index()].contains(&t)
+            && !st.early_done[agent.index()].contains(&t)
             && st.board.task(t).needs.iter().all(|n| need_done(n))
-    }) {
-        return Some((t, false));
-    }
-    // b) When there is none, the piece the other agent is writing — never
-    // while it waits for its base.
-    if !writing {
-        return None;
-    }
-    (0..st.board.len())
-        .find(|&t| {
-            st.board.state(t) == State::Writing
-                && st.board.writer(t) == Some(other)
-                && !st.ahead_done[agent.index()].contains(&t)
-        })
-        .map(|t| (t, true))
+    })
 }
 
 /// The piece `agent` writes again now: the lowest Ready piece that is in
@@ -906,27 +790,6 @@ fn retry_piece(st: &Shared, agent: Agent) -> Option<usize> {
     })
 }
 
-/// True when the work-ahead wait on piece `id` ends. `same` is when the
-/// piece was being written by the other agent when the work ahead started.
-/// The wait ends when this agent gets an order, the run is over or stopped,
-/// or — for a piece nobody had started — somebody starts that piece: the
-/// other agent ending its own piece does not end it. For a piece the other
-/// agent was writing, it also ends when the other agent no longer writes
-/// that piece.
-fn stop_ahead(st: &Shared, agent: Agent, other: Agent, id: usize, same: bool) -> bool {
-    if st.stop.is_some() || st.over() || st.board.next(agent) != Order::Wait {
-        return true;
-    }
-    match st.board.state(id) {
-        // Nobody had started it: it ends when somebody starts it.
-        State::Ready => st.board.writer(id).is_some(),
-        // Being written: with `same`, when the other agent no longer writes
-        // it; without, the piece was started by somebody else.
-        State::Writing => !same || st.board.writer(id) != Some(other),
-        _ => true,
-    }
-}
-
 /// True while a piece of the base is still open: the wait ends when ALL are closed.
 fn base_open(states: &[State]) -> bool {
     states.iter().any(|s| !matches!(s, State::Joined | State::NoChange | State::Stuck))
@@ -940,7 +803,6 @@ fn agent_thread<E>(
     lock: &Mutex<Shared>,
     cv: &Condvar,
     on_event: &E,
-    ahead: &Mutex<Vec<AheadRecord>>,
     early: &Mutex<Vec<EarlyRecord>>,
 ) where
     E: Fn(&Event) + Sync,
@@ -973,73 +835,58 @@ fn agent_thread<E>(
                                 task: st.board.task(id).clone(),
                             };
                         }
-                        // This agent can work ahead on the next piece — a
-                        // piece nobody has started that it cannot take now,
-                        // or, when there is none, the piece the other agent
-                        // is writing: take it and work ahead, once per piece.
-                        if let Some((id, same)) = ahead_piece(&st, agent, worker) {
-                            st.ahead_done[agent.index()].push(id);
-                            // Form a with writes_early: the agent that
-                            // begins the piece keeps it. The board starts
-                            // it for real; the base of the piece is kept
-                            // with the step. No work ahead, no cut.
-                            if !same && worker.writes_early() {
-                                st.board
-                                    .start_early(agent, id)
-                                    .expect("ahead_piece chose a Ready piece");
-                                st.running += 1;
-                                st.busy[agent.index()] = true;
-                                st.writing[agent.index()] = true;
-                                let other = agent.other();
-                                let mut base: Vec<usize> = (0..st.board.len())
-                                    .filter(|&t| {
-                                        st.board.state(t) == State::Writing
-                                            && st.board.writer(t) == Some(other)
-                                    })
-                                    .collect();
-                                base.extend(
-                                    st.entries[other.index()]
-                                        .iter()
-                                        .map(|(t, _)| *t),
-                                );
-                                // The tip the early work of the other agent
-                                // kept, when it waits for its base: the piece
-                                // is begun on top of it. Read under the lock.
-                                let from = if st.early_waiting[other.index()] {
-                                    st.early_tip[other.index()].clone()
-                                } else {
-                                    None
-                                };
-                                // The base of this early write: a piece of it
-                                // that fails is written again at once by the
-                                // agent that is free.
-                                st.early_base[agent.index()] = base.clone();
-                                cv.notify_all();
-                                break Step::Early {
-                                    id,
-                                    task: st.board.task(id).clone(),
-                                    base,
-                                    from,
-                                };
-                            }
-                            st.ahead_now[agent.index()] = Some(id);
+                        // When the worker writes early, this agent begins
+                        // the next piece for real and keeps it, once per
+                        // piece: the board starts it; the base of the piece
+                        // is kept with the step.
+                        if let Some(id) = early_piece(&st, agent, worker) {
+                            st.early_done[agent.index()].push(id);
+                            st.board
+                                .start_early(agent, id)
+                                .expect("early_piece chose a Ready piece");
+                            st.running += 1;
+                            st.busy[agent.index()] = true;
+                            st.writing[agent.index()] = true;
+                            let other = agent.other();
+                            let mut base: Vec<usize> = (0..st.board.len())
+                                .filter(|&t| {
+                                    st.board.state(t) == State::Writing
+                                        && st.board.writer(t) == Some(other)
+                                })
+                                .collect();
+                            base.extend(
+                                st.entries[other.index()]
+                                    .iter()
+                                    .map(|(t, _)| *t),
+                            );
+                            // The tip the early work of the other agent
+                            // kept, when it waits for its base: the piece
+                            // is begun on top of it. Read under the lock.
+                            let from = if st.early_waiting[other.index()] {
+                                st.early_tip[other.index()].clone()
+                            } else {
+                                None
+                            };
+                            // The base of this early write: a piece of it
+                            // that fails is written again at once by the
+                            // agent that is free.
+                            st.early_base[agent.index()] = base.clone();
                             cv.notify_all();
-                            break Step::Ahead {
+                            break Step::Early {
                                 id,
                                 task: st.board.task(id).clone(),
-                                same,
+                                base,
+                                from,
                             };
                         }
-                        // Otherwise wait as today, and wake to work ahead as
-                        // soon as the other agent starts writing a piece this
-                        // agent has not worked ahead on.
+                        // Otherwise wait: no piece to begin.
                         st = cv
                             .wait_while(st, |st| {
                                 st.stop.is_none()
                                     && !st.over()
                                     && st.board.next(agent) == Order::Wait
                                     && retry_piece(st, agent).is_none()
-                                    && ahead_piece(st, agent, worker).is_none()
+                                    && early_piece(st, agent, worker).is_none()
                             })
                             .expect("a thread panicked while holding the lock");
                     }
@@ -1131,23 +978,6 @@ fn agent_thread<E>(
                     title: task.title.clone(),
                     joined: Vec::new(),
                 });
-                // The other agent may have worked ahead on this piece: wait
-                // until that work has been cut and kept, on the condvar. The
-                // wait cannot lock: it ends as soon as the work ahead ends —
-                // and a work ahead that failed or kept nothing ends it with
-                // nothing — so the write starts as today.
-                let ahead = {
-                    let mut st = lock.lock().unwrap();
-                    while st.ahead_now[agent.other().index()] == Some(id) {
-                        st = cv
-                            .wait(st)
-                            .expect("a thread panicked while holding the lock");
-                    }
-                    st.ahead_kept[agent.other().index()]
-                        .iter()
-                        .find(|(t, _)| *t == id)
-                        .and_then(|(_, kept)| kept.clone())
-                };
                 // A join of this line runs to its end and leaves the line
                 // before the update: the update must not replay a commit
                 // that main already took. The count is read after the wait:
@@ -1161,8 +991,7 @@ fn agent_thread<E>(
                     }
                     st.open_commits(agent)
                 };
-                let outcome =
-                    write_or_fix(agent, hands, worker, &task, open, None, ahead.as_ref(), lock, cv);
+                let outcome = write_or_fix(agent, hands, worker, &task, open, None, lock, cv);
                 {
                     let mut st = lock.lock().unwrap();
                     st.running -= 1;
@@ -1175,20 +1004,12 @@ fn agent_thread<E>(
                             commits,
                             files,
                             head,
-                            answer,
                         } => {
                             st.entries[agent.index()].push((id, commits));
                             st.tips[agent.index()] = Some(head);
                             st.board
                                 .written(id, files)
                                 .expect("a Writing task closes");
-                            // The answer ends with an AHEAD: line when the
-                            // worker had a work ahead to judge: the word
-                            // goes to the final text, next to the line of
-                            // the work ahead.
-                            if let Some(word) = ahead_answer_word(&answer) {
-                                st.ahead_used.push((id, word));
-                            }
                         }
                         Outcome::NoCommit(answer) => {
                             if st.fails[id] == 0 {
@@ -1258,7 +1079,7 @@ fn agent_thread<E>(
                     }
                     st.open_commits(agent)
                 };
-                let outcome = write_or_fix(agent, hands, worker, &task, open, Some(&report), None, lock, cv);
+                let outcome = write_or_fix(agent, hands, worker, &task, open, Some(&report), lock, cv);
                 {
                     let mut st = lock.lock().unwrap();
                     st.running -= 1;
@@ -1358,97 +1179,6 @@ fn agent_thread<E>(
                     joined: Vec::new(),
                 });
                 cv.notify_all();
-            }
-            Step::Ahead { id, task, same } => {
-                // Work ahead with the lock released, in the agent's own
-                // copy: peek puts the other's right-now state in it, ahead
-                // works there, and keep saves what was done under
-                // refs/ahead/<id> and brings the copy back to main
-                // whatever happened. A scoped watcher sets stop as soon as
-                // the wait ends — this agent gets an order, the run ends or
-                // stops, somebody starts the piece, or, when the piece was
-                // being written, the other agent stops writing it — by
-                // waiting on the condvar, never polling or sleeping.
-                // ahead returns soon after stop is set; then it sees
-                // finished and the scope ends. Working ahead counts in
-                // nothing and never holds a join. An Err of peek or keep
-                // ends the record Failed and never stops the run.
-                let other = agent.other();
-                let copy = hands.copy(agent);
-                let stop = Arc::new(AtomicBool::new(false));
-                let finished = Arc::new(AtomicBool::new(false));
-                thread::scope(|s| {
-                    let stop_w = Arc::clone(&stop);
-                    let finished_w = Arc::clone(&finished);
-                    s.spawn(move || {
-                        let mut st = lock.lock().unwrap();
-                        loop {
-                            if finished_w.load(Ordering::SeqCst) {
-                                return;
-                            }
-                            if stop_ahead(&st, agent, other, id, same) {
-                                stop_w.store(true, Ordering::SeqCst);
-                                return;
-                            }
-                            st = cv.wait(st).unwrap();
-                        }
-                    });
-                    let mut kept: Option<Kept> = None;
-                    let seconds;
-                    let mut cut = false;
-                    let result = match hands.peek(agent) {
-                        Err(e) => {
-                            seconds = 0.0;
-                            Err(format!("peek: {e}"))
-                        }
-                        Ok(peeked) => {
-                            let started = Instant::now();
-                            let ahead = worker.ahead(agent, &copy, &task, &stop);
-                            seconds = started.elapsed().as_secs_f64();
-                            // stop as ahead ended it, read before keep runs:
-                            // a call that ended by itself must not be cut.
-                            cut = stop.load(Ordering::SeqCst);
-                            // keep runs whatever ahead returned.
-                            match hands.keep(agent, id, &peeked) {
-                                Ok(k) => {
-                                    kept = k;
-                                    ahead
-                                }
-                                Err(e) => Err(format!("keep: {e}")),
-                            }
-                        }
-                    };
-                    finished.store(true, Ordering::SeqCst);
-                    cv.notify_all();
-                    let end = match result {
-                        Ok(text) => {
-                            if cut {
-                                AheadEnd::Cut(text)
-                            } else if text.is_some() {
-                                AheadEnd::Ready(text)
-                            } else {
-                                AheadEnd::Nothing
-                            }
-                        }
-                        Err(why) => AheadEnd::Failed(why),
-                    };
-                    // The work ahead ended: the writer of the piece, if it
-                    // comes to it now, wakes here with what was kept.
-                    {
-                        let mut st = lock.lock().unwrap();
-                        st.ahead_now[agent.index()] = None;
-                        st.ahead_kept[agent.index()].push((id, kept.clone()));
-                    }
-                    ahead.lock().unwrap().push(AheadRecord {
-                        agent,
-                        id,
-                        seconds,
-                        end,
-                        kept,
-                        same,
-                    });
-                    cv.notify_all();
-                });
             }
             Step::Early {
                 id,
@@ -1569,7 +1299,6 @@ fn write_or_fix(
     task: &Task,
     open: usize,
     report: Option<&str>,
-    ahead: Option<&Kept>,
     lock: &Mutex<Shared>,
     cv: &Condvar,
 ) -> Outcome {
@@ -1592,18 +1321,9 @@ fn write_or_fix(
         cv.notify_all();
     }
     let copy = hands.copy(agent);
-    if ahead.is_some() {
-        // The commits the other agent kept of its work ahead on this
-        // piece: fetched into the copy after the update of the line and
-        // before the worker runs. Nothing is applied by the program: the
-        // worker decides what to take of them.
-        if let Err(e) = hands.fetch_ahead(agent, task.id) {
-            return Outcome::Fatal(format!("the work ahead fetch: {e}"));
-        }
-    }
     let written = match report {
         Some(report) => worker.fix(agent, &copy, task, report),
-        None => worker.write(agent, &copy, task, ahead),
+        None => worker.write(agent, &copy, task, None),
     };
     let answer = match written {
         Ok(answer) => answer,
@@ -1638,7 +1358,6 @@ fn write_or_fix(
                 commits: 0,
                 files: Vec::new(),
                 head: start.commit,
-                answer: answer.clone(),
             };
         }
         if !work.left.is_empty() {
@@ -1665,7 +1384,6 @@ fn write_or_fix(
         commits: work.commits,
         files: work.files,
         head: work.head,
-        answer: answer.clone(),
     }
 }
 
@@ -1748,8 +1466,7 @@ fn early_write(
     };
     // The copy is back on main and clean: a join of this line may run while
     // the agent waits for the base, so busy is lifted for the wait — and so
-    // is writing, since the agent is waiting, not writing: the other agent's
-    // work ahead does not fire on this piece while it waits. Both go back up
+    // is writing, since the agent is waiting, not writing. Both go back up
     // for step 4, which changes the copy again.
     {
         let mut st = lock.lock().unwrap();
@@ -1785,7 +1502,7 @@ fn early_write(
     }
     // Step 4 changes the copy: busy and writing again, so no join of this
     // line runs while the line is updated and the early commits are picked
-    // on top, and the other agent's work ahead does not fire meanwhile.
+    // on top.
     {
         let mut st = lock.lock().unwrap();
         st.busy[agent.index()] = true;
@@ -1979,20 +1696,6 @@ fn answer_summary(answer: &str) -> Option<String> {
         parts.push(rest.as_str());
     }
     Some(parts.join(" "))
-}
-
-/// The word after "AHEAD:" in the last line of an answer that ends with
-/// one — "all", "part" or "nothing" — None otherwise. The line is the one
-/// the work-ahead block of the write asks for: "AHEAD: all", a few words
-/// why, and nothing after it.
-fn ahead_answer_word(answer: &str) -> Option<String> {
-    let line = answer.lines().last()?.trim();
-    let rest = line.strip_prefix("AHEAD:")?.trim();
-    let word = rest.split_whitespace().next()?;
-    match word {
-        "all" | "part" | "nothing" => Some(word.to_string()),
-        _ => None,
-    }
 }
 
 /// A worker failure: drop the task and count it. The second time for the

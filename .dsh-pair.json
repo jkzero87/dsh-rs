@@ -67,6 +67,5 @@
     }
   ],
   "limit_min": 30,
-  "ahead": true,
   "early": true
 }

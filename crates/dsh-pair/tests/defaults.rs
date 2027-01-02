@@ -166,7 +166,7 @@ fn the_defaults_are_pure() {
 }
 
 /// A good .dsh-pair.json: the checks, each a string check with no paths,
-/// the limit_min, and the "ahead" switch off when the file has none.
+/// and the limit_min.
 #[test]
 fn the_checks_file_is_read() {
     let t = Temp::new("checks-good");
@@ -175,8 +175,7 @@ fn the_checks_file_is_read() {
         r#"{"checks": ["cargo test --offline -p dsh-pair", "cd app && cargo test --offline"], "limit_min": 30}"#,
     )
     .unwrap();
-    let (checks, limit, ahead) = dsh_pair::defaults::read_checks(t.repo()).unwrap();
-    assert!(!ahead, "the switch is off when the file has none");
+    let (checks, limit) = dsh_pair::defaults::read_checks(t.repo()).unwrap();
     assert_eq!(
         checks,
         vec![
@@ -211,7 +210,7 @@ fn a_check_is_a_string_or_an_object_with_paths() {
         ]}"#,
     )
     .unwrap();
-    let (checks, _, _) = dsh_pair::defaults::read_checks(t.repo()).unwrap();
+    let (checks, _) = dsh_pair::defaults::read_checks(t.repo()).unwrap();
     assert_eq!(checks.len(), 3);
     // The string: no paths, it always runs.
     assert_eq!(checks[0].run, "cargo test --offline");
@@ -236,46 +235,17 @@ fn a_check_is_a_string_or_an_object_with_paths() {
     }
 }
 
-/// A missing file means no checks, no limit and the switch off.
+/// A missing file means no checks and no limit.
 #[test]
 fn a_missing_checks_file_means_no_checks() {
     let t = Temp::new("checks-missing");
-    let (checks, limit, ahead) = dsh_pair::defaults::read_checks(t.repo()).unwrap();
+    let (checks, limit) = dsh_pair::defaults::read_checks(t.repo()).unwrap();
     assert!(checks.is_empty());
     assert_eq!(limit, None);
-    assert!(!ahead);
 }
 
-/// The "ahead" switch next to limit_min: absent or false is off, true is
-/// on, and anything else — a string, a number, null — is an Err naming the
-/// file path, as limit_min does.
-#[test]
-fn the_ahead_switch_reads_true_and_false_and_errs_on_anything_else() {
-    let t = Temp::new("ahead-switch");
-    let path = t.repo().join(".dsh-pair.json");
-    std::fs::write(&path, r#"{"ahead": true}"#).unwrap();
-    assert!(dsh_pair::defaults::read_checks(t.repo()).unwrap().2);
-    std::fs::write(&path, r#"{"ahead": false}"#).unwrap();
-    assert!(!dsh_pair::defaults::read_checks(t.repo()).unwrap().2);
-    std::fs::write(&path, r#"{"checks": []}"#).unwrap();
-    assert!(!dsh_pair::defaults::read_checks(t.repo()).unwrap().2);
-    let want = path.display().to_string();
-    for bad in [
-        r#"{"ahead": "yes"}"#,
-        r#"{"ahead": 1}"#,
-        r#"{"ahead": null}"#,
-        r#"{"ahead": {}}"#,
-    ] {
-        std::fs::write(&path, bad).unwrap();
-        let err = dsh_pair::defaults::read_checks(t.repo()).unwrap_err();
-        assert!(err.contains(&want), "the path is not named: {err}");
-        assert!(err.contains("ahead"), "the Err names the switch: {err}");
-    }
-}
-
-/// The "early" switch next to "ahead", with the same rules: absent or false
-/// is off, true is on, and anything else — a string, a number, null — is an
-/// Err naming the file path.
+/// The "early" switch: absent or false is off, true is on, and anything
+/// else — a string, a number, null — is an Err naming the file path.
 #[test]
 fn the_early_switch_reads_true_and_false_and_errs_on_anything_else() {
     let t = Temp::new("early-switch");
@@ -285,6 +255,9 @@ fn the_early_switch_reads_true_and_false_and_errs_on_anything_else() {
     std::fs::write(&path, r#"{"early": false}"#).unwrap();
     assert!(!dsh_pair::defaults::read_early(t.repo()).unwrap());
     std::fs::write(&path, r#"{"checks": []}"#).unwrap();
+    assert!(!dsh_pair::defaults::read_early(t.repo()).unwrap());
+    // A file with "ahead" and no "early" gives early off.
+    std::fs::write(&path, r#"{"ahead": true}"#).unwrap();
     assert!(!dsh_pair::defaults::read_early(t.repo()).unwrap());
     let want = path.display().to_string();
     for bad in [
