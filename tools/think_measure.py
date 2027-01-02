@@ -24,6 +24,13 @@ The row, one line per session, sorted by start time:
   bias             the word-bias state of that engine log: on, off, or - when
                    the log does not say
 
+After the table, a summary: one line for the sessions with word-bias "on" and
+one for the rest ("off" and "-" together), each with the number of sessions
+and the medians of r/a, hes/1k, ms/win and dr/win ("-" values skipped), over
+the sessions with steps >= --min-steps and argsCh >= --min-args; "too few"
+marks a group with fewer than 3 sessions. --selftest runs the in-memory test
+of the medians and the summary and exits.
+
 Those e5 lines have no time and no session id, so the log is matched to the
 session by prompt and token counts: a reply of the session (prompt =
 usage.cacheReadTokens + usage.inputTokens, output = usage.outputTokens) is a
@@ -194,14 +201,79 @@ def measure(path, logs):
             "-" if args == 0 else f"{think / args:.2f}", hes, ms_s, dr_s, bias)
 
 
+def median(values):
+    """Median of a list of floats, sorted in place; None when empty."""
+    if not values:
+        return None
+    values.sort()
+    n = len(values)
+    return values[n // 2] if n % 2 else (values[n // 2 - 1] + values[n // 2]) / 2
+
+
+SUMMARY_COLS = ((6, "r/a", 2), (7, "hes/1k", 1), (8, "ms/win", 1), (9, "dr/win", 1))
+
+
+def summary_lines(rows, min_steps, min_args):
+    """One line per word-bias group ("on", then the rest) over the rows with
+    steps >= min_steps and argsCh >= min_args; "-" medians are skipped."""
+    groups = {"on": [], "off/-": []}
+    for r in rows:
+        if r[2] >= min_steps and r[5] >= min_args:
+            groups["on" if r[10] == "on" else "off/-"].append(r)
+    lines = []
+    for label in ("on", "off/-"):
+        grp = groups[label]
+        parts = []
+        for col, name, digits in SUMMARY_COLS:
+            med = median([float(r[col]) for r in grp if r[col] != "-"])
+            parts.append(f"{name} {'-' if med is None else format(med, f'.{digits}f')}")
+        n = len(grp)
+        line = f"  {label} {n} session{'' if n == 1 else 's'}  " + "  ".join(parts)
+        if n < 3:
+            line += "  too few"
+        lines.append(line)
+    return lines
+
+
+def selftest():
+    """Medians, grouping, filtering and "too few" on made-up rows, in memory."""
+    def row(steps, argsCh, ra, hes, ms, dr, bias):
+        return ("2027-01-01 10:00", "abcd1234", steps, 0, 0, argsCh, ra, hes, ms, dr, bias)
+
+    assert median([1.0, 3.0]) == 2.0
+    assert median([5.0, 1.0, 3.0]) == 3.0
+    assert median([]) is None
+    rows = [
+        row(20, 20000, "2.00", "5.0", "100.0", "1.0", "on"),
+        row(30, 25000, "4.00", "-", "300.0", "2.0", "on"),
+        row(25, 30000, "6.00", "7.0", "-", "3.0", "on"),
+        row(10, 20000, "9.99", "9.9", "9.9", "9.9", "on"),    # steps below the limit
+        row(20, 19999, "8.88", "8.8", "8.8", "8.8", "off"),   # argsCh below the limit
+        row(20, 20000, "1.00", "1.0", "10.0", "1.0", "off"),
+    ]
+    lines = summary_lines(rows, 20, 20000)
+    assert lines[0] == "  on 3 sessions  r/a 4.00  hes/1k 6.0  ms/win 200.0  dr/win 2.0", lines[0]
+    assert lines[1] == ("  off/- 1 session  r/a 1.00  hes/1k 1.0  ms/win 10.0  dr/win 1.0"
+                        "  too few"), lines[1]
+    print("selftest ok")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--since", help='keep sessions starting at or after "YYYY-MM-DD HH:MM" (local time)')
     ap.add_argument("--root", default=SESSIONS_DIR, help="sessions directory (default %(default)s)")
     ap.add_argument("--logs", default=LOGS_DIR, help="engine log directory (default %(default)s)")
+    ap.add_argument("--min-steps", type=int, default=20, metavar="N",
+                    help="the summary counts sessions with steps >= N (default %(default)s)")
+    ap.add_argument("--min-args", type=int, default=20000, metavar="N",
+                    help="the summary counts sessions with argsCh >= N (default %(default)s)")
+    ap.add_argument("--selftest", action="store_true", help="run the in-memory summary test and exit")
     ap.add_argument("prefixes", nargs="*", metavar="SESSION_ID_PREFIX",
                     help="keep sessions whose id starts with one of these")
     args = ap.parse_args()
+    if args.selftest:
+        selftest()
+        return
     since = None
     if args.since:
         for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"):
@@ -247,6 +319,9 @@ def main():
     for r in table:
         print("  ".join(str(v).rjust(w) if i not in (0, 1, len(header) - 1) else str(v).ljust(w)
                         for i, (v, w) in enumerate(zip(r, widths))))
+    print(f"summary (sessions with steps >= {args.min_steps} and argsCh >= {args.min_args})")
+    for line in summary_lines([row for _start, row in rows], args.min_steps, args.min_args):
+        print(line)
 
 
 if __name__ == "__main__":
