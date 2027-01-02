@@ -89,6 +89,60 @@ async fn two_hundred_rows_scroll_the_sidebar_in_a_900x600_window(cx: &mut TestAp
     );
 }
 
+/// Sidebar cut task (Juan 2026-12-29): the reported title — a path whose
+/// slashes gpui's line segmenter also breaks after — clamps to two lines at
+/// the sidebar's width, and the drawn title stays inside its card: the
+/// second line does not run out of the card without "…". The row carries the
+/// title id, so `window.find` reads the drawn title's bounds.
+#[gpui_kit::test]
+async fn the_reported_title_stays_inside_the_sidebar_card(cx: &mut TestAppContext) {
+    const W: f32 = 900.;
+    const H: f32 = 600.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.rows.push(SessionRow {
+                id: "reported".into(),
+                label: "Create tools/think_measure.py (Python standard library only, one file): ..."
+                    .into(),
+                cwd: CWD.into(),
+                updated: 0,
+                running: false,
+                waiting_approval: false,
+                last_end: "completed".into(),
+                // A task row (worked_ms >= TASK_ROW_MIN_WORKED_MS) so the
+                // row renders the clamped two-line title.
+                worked_ms: 120_000,
+                turns: 1,
+                files_changed: None,
+                added: None,
+                removed: None,
+                archived: false,
+            });
+            view
+        })
+    })
+    .await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let card = window.find("session-row-reported").bounds();
+        let title = window.find("session-title-reported").bounds();
+        // The drawn title lies inside the card on every edge: the second
+        // line stays within the card instead of running out of it.
+        assert!(
+            title.origin.x >= card.origin.x
+                && title.origin.y >= card.origin.y
+                && title.origin.x + title.size.width <= card.origin.x + card.size.width
+                && title.origin.y + title.size.height <= card.origin.y + card.size.height,
+            "the drawn title is outside the card: title {title:?}, card {card:?}"
+        );
+    })
+    .unwrap();
+}
+
 /// Dock-polish task STEP 3: every text of both tooltips carries an explicit
 /// colour that reads on the card — at least 4.5:1 against `nn_card_solid`,
 /// the surface both cards draw on. [`row_tooltip_lines`] and

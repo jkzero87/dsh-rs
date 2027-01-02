@@ -264,14 +264,55 @@ pub(crate) fn clamp_title(title: &str, line_width: f32, measure: impl Fn(char) -
             sep,
         });
     }
+    // The segments gpui's wrap_line breaks the title into. Its break
+    // positions come from icu_segmenter's UAX #14 line segmenter, which
+    // allows a break not only at a space but also after characters such as
+    // "/" and "-": "tools/think_measure.py" is one space-word yet two
+    // segments ("tools/" and "think_measure.py"). A break is not allowed
+    // before "/" or "." (UAX #14 forbids a break before those), so the
+    // space in "Review /home" and in "file): ..." stays glued to what
+    // follows. The count walk below runs over these segments, so a title
+    // gpui breaks inside a space-word is counted the way it is drawn.
+    let mut segs: Vec<Word> = Vec::new();
+    let chars: Vec<(usize, char)> = title.char_indices().collect();
+    let mut seg_start = 0usize;
+    let mut seg_width = 0.;
+    for (i, &(ix, ch)) in chars.iter().enumerate() {
+        seg_width += measure(ch);
+        if i + 1 == chars.len() {
+            break;
+        }
+        let next = chars[i + 1].1;
+        let brk = match ch {
+            '/' | '-' => true,
+            ' ' => next != '/' && next != '.',
+            _ => false,
+        };
+        if brk {
+            let end = ix + ch.len_utf8();
+            segs.push(Word {
+                text: &title[seg_start..end],
+                width: seg_width,
+                sep: 0.,
+            });
+            seg_start = end;
+            seg_width = 0.;
+        }
+    }
+    if seg_start < title.len() {
+        segs.push(Word {
+            text: &title[seg_start..],
+            width: seg_width,
+            sep: 0.,
+        });
+    }
     // Does the whole title fit the two lines? The walk mirrors gpui's
-    // wrap_line: every word leads with its separator, except the first on
-    // its line; a word wider than the line starts a fresh line — gpui
-    // keeps the words before it at a word boundary — and is broken between
-    // characters, each piece carrying at most line_width.
+    // wrap_line over the segments: a segment wider than the line starts a
+    // fresh line — gpui keeps the segments before it at a break — and is
+    // broken between characters, each piece carrying at most line_width.
     let mut lines = 1usize;
     let mut used = 0.;
-    for word in words.iter() {
+    for word in segs.iter() {
         if word.width > line_width {
             if used > 0. {
                 lines += 1;
@@ -437,6 +478,9 @@ pub(super) fn task_row_children(
         end_mark(&row.last_end)
     };
     let title_el = div()
+        // The layout test (sidebar cut task) finds the drawn title with
+        // window.find to check its lines stay inside the card.
+        .id(format!("session-title-{}", row.id))
         .flex_1()
         .min_w_0()
         .text_size(theme::TEXT_BODY)
@@ -446,7 +490,10 @@ pub(super) fn task_row_children(
         // #FFD6E8 on the open, running and waiting ones.
         .text_color(title_color)
         .line_clamp(2)
-        .child(title);
+        .child(title)
+        // Observed like the row: the layout test finds the drawn title by
+        // id and checks its lines stay inside the card.
+        .test_support();
     // The info line: prefix · folder · worked (or the status word) ·
     // ±lines, then the clock time at the right edge.
     let mut parts: Vec<AnyElement> = Vec::new();

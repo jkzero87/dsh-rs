@@ -257,6 +257,31 @@ fn the_sidebar_title_clamps_to_two_lines_at_a_word_with_an_ellipsis() {
 }
 
 #[test]
+fn the_sidebar_title_clamps_the_reported_title_at_the_sidebar_width() {
+    // The reported title (Juan 2026-12-29) at the width of the sidebar: the
+    // title column is sidebar_width - SIDEBAR_TITLE_COLUMN_OFFSET wide. The
+    // same fake measure as the test above. clamp_title now counts gpui's
+    // break positions — a break is also allowed after "/", so
+    // "tools/think_measure.py" is two segments, not one word — so it sees
+    // more than two lines and clamps with "…" instead of handing the title
+    // back whole for gpui to wrap past the card.
+    fn measure(ch: char) -> f32 {
+        if ch == ' ' {
+            5.
+        } else {
+            10.
+        }
+    }
+    // The title column at the minimum sidebar width: SIDEBAR_WIDTH_MIN (240,
+    // theme.rs) less SIDEBAR_TITLE_COLUMN_OFFSET (64, rows.rs) = 176.
+    let line = 240. - 64.;
+    let title = "Create tools/think_measure.py (Python standard library only, one file): ...";
+    let out = clamp_title(title, line, measure);
+    assert_ne!(out, title, "the title must be clamped, not returned whole");
+    assert!(out.ends_with('…'), "the clamp must end with an ellipsis");
+}
+
+#[test]
 fn local_day_number_uses_the_offset() {
     assert_eq!(local_day_number(0, 0), 0);
     assert_eq!(local_day_number(86_400_000, 0), 1);
