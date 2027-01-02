@@ -994,6 +994,9 @@ pub(crate) struct Segment {
     /// Joined to the one before by `&&`; otherwise by `;`, a new line, or
     /// nothing.
     pub(crate) and: bool,
+    /// Joined to the one before by `|`: it reads the pipe, and what it
+    /// prints is the pipeline's output.
+    pub(crate) piped: bool,
     /// Its output does not reach the model as it is: a pipe or a redirect.
     pub(crate) diverted: bool,
 }
@@ -1010,6 +1013,11 @@ pub fn bash_reads(command: &str) -> Vec<BashRead> {
     // Whether this segment ran for sure, and succeeded for sure.
     let mut sure = true;
     for (index, segment) in segments.iter().enumerate() {
+        // A later part of a pipeline: the reader saw it only as the pipe's
+        // tail before, and it stays out of the reads.
+        if segment.piped {
+            continue;
+        }
         // The command as a whole succeeded, so a run of `&&` up to the end
         // ran in full.
         let runs = !segment.and || sure || segments[index..].iter().all(|later| later.and);
@@ -1134,14 +1142,12 @@ pub(crate) fn split_command(command: &str) -> Option<Vec<Segment>> {
                     }
                     return None;
                 }
-                if !piped {
-                    segments.push(Segment {
-                        words: std::mem::take(&mut words),
-                        and,
-                        diverted: diverted || is_pipe,
-                    });
-                }
-                // The later parts of a pipeline read the pipe: not kept.
+                segments.push(Segment {
+                    words: std::mem::take(&mut words),
+                    and,
+                    piped,
+                    diverted: diverted || is_pipe,
+                });
                 words.clear();
                 piped = is_pipe;
                 diverted = false;

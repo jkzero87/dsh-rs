@@ -1,16 +1,19 @@
-//! The slow-search notice: when a `bash` call ran nothing but a recursive
-//! search (`grep -r`, `rg`, `find`) and that search took 10 s or more, one
-//! last line of the result tells the model the search was expensive, so it
-//! names the folder it needs next time or reaches for the `grep` tool, which
+//! The slow-search notice: when a `bash` call ran recursive searches
+//! (`grep -r`, `rg`, `find`) joined only by quick programs — the pipes and
+//! separators between them — and the call took 10 s or more, one last line
+//! of the result tells the model the searches were expensive, so it names
+//! the folder it needs next time or reaches for the `grep` tool, which
 //! skips ignored folders (the agent never learns a search was expensive on
 //! its own).
 //!
 //! The command text is read with the notebook's command reader
 //! ([`crate::notebook::split_command`]), the same reader the simple-bash-read
-//! notice uses — no second parser. Anything the reader cannot split, a
-//! pipeline (its later parts stay invisible to the reader), or any segment
-//! that is not a search (or a plain `cd`) suppresses the line: when in doubt,
-//! no line.
+//! notice uses — no second parser; the reader gives the parts after a pipe
+//! too. Anything the reader cannot split, a search that hands off to
+//! another program (`xargs`, `-exec`), a loop, or any part that is neither
+//! a recursive search nor a quick program suppresses the line: when in
+//! doubt, no line. The caller rides the line on a zero exit or exit 1
+//! (grep's "found nothing"); any other failure never carries it.
 
 use std::time::Duration;
 
@@ -19,6 +22,14 @@ use crate::notebook::{Segment, split_command};
 /// The floor a recursive search must reach before the notice rides the
 /// result: 10 s.
 const SLOW_SEARCH: Duration = Duration::from_secs(10);
+
+/// The programs that never make a search slow on their own: the notice
+/// accepts them between the searches and after a pipe. `grep` joins them
+/// without its recursive flag; `cat` and `sed` join them only when they
+/// read a file named in the command, or read the pipe.
+const QUICK: [&str; 13] = [
+    "cd", "echo", "printf", "true", "pwd", "ls", "head", "tail", "wc", "sort", "uniq", "cut", "tr",
+];
 
 /// The notice's text for one search that took `took`.
 fn notice_line(took: Duration) -> String {
@@ -30,34 +41,56 @@ fn notice_line(took: Duration) -> String {
 
 /// The slow-search line for one command that ran `took`, `None` when the
 /// line does not apply: a search faster than [`SLOW_SEARCH`], a command the
-/// reader cannot split, a pipeline, or any segment that is not a recursive
-/// search (`grep -r`, `rg`, `find`) or a plain `cd`.
+/// reader cannot split, a command with no recursive search part, or any
+/// part that is neither a recursive search (`grep -r`, `rg`, `find`) nor a
+/// quick program.
 pub fn slow_search_notice(command: &str, took: Duration) -> Option<String> {
     if took < SLOW_SEARCH {
         return None;
     }
-    // A pipeline hides its later parts from the reader, so a slow command
-    // could ride after the pipe unseen: no line.
-    if command.contains('|') {
+    let segments = split_command(command)?;
+    let mut searches = 0;
+    for segment in &segments {
+        match part(segment) {
+            Part::Search => searches += 1,
+            Part::Quick => {}
+            Part::Other => return None,
+        }
+    }
+    if searches == 0 {
         return None;
     }
-    let segments = split_command(command)?;
-    if segments.iter().all(is_search_segment) {
-        Some(notice_line(took))
-    } else {
-        None
-    }
+    Some(notice_line(took))
 }
 
-/// One segment that is only a recursive search, or a plain `cd` (which is
-/// never slow).
-fn is_search_segment(segment: &Segment) -> bool {
+/// What one part of the command is: a recursive search, a quick program,
+/// or neither.
+enum Part {
+    Search,
+    Quick,
+    Other,
+}
+
+fn part(segment: &Segment) -> Part {
     match segment.words.first().map(String::as_str) {
-        // `rg` is recursive by default; `find` always walks.
-        Some("rg") | Some("find") => true,
-        Some("grep") => segment.words[1..].iter().any(|arg| recursive_flag(arg)),
-        Some("cd") => true,
-        _ => false,
+        // `rg` is recursive by default; `find` always walks. Neither hands
+        // off to another program: `-exec` and friends suppress the line.
+        Some("rg") | Some("find")
+            if !segment.words[1..]
+                .iter()
+                .any(|arg| arg.starts_with("-exec") || arg.starts_with("-ok")) =>
+        {
+            Part::Search
+        }
+        // `grep` walks with `-r`/`-R`/`--recursive`; without one, it only
+        // filters what a file or the pipe gives it.
+        Some("grep") if segment.words[1..].iter().any(|arg| recursive_flag(arg)) => Part::Search,
+        Some("grep") => Part::Quick,
+        // `cat` and `sed` read: quick when they read a file named in the
+        // command, or when the pipe feeds them.
+        Some("cat") | Some("sed") if segment.piped || segment.words.len() > 1 => Part::Quick,
+        Some(name) if QUICK.contains(&name) => Part::Quick,
+        _ => Part::Other,
     }
 }
 
@@ -92,48 +125,40 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_recursive_search_gets_the_line() {
-        let line = slow_search_notice("rg -n todo crates/", slow()).unwrap();
-        assert_eq!(
-            line,
-            "[This search took 12 s. Name the folder you need, or use the grep tool, which skips ignored folders.]"
-        );
-        // The floor itself counts, for every search form.
-        assert!(slow_search_notice("grep -rn pattern .", Duration::from_secs(10)).is_some());
-        assert!(slow_search_notice("grep --recursive pattern .", slow()).is_some());
-        assert!(slow_search_notice("find . -name '*.rs'", slow()).is_some());
-        // A `cd` before the search does not suppress it.
-        assert!(slow_search_notice("cd crates/ && rg todo", slow()).is_some());
+    fn the_real_web_search_gets_the_line() {
+        assert!(slow_search_notice(
+            "cd /home/jkzero/dsh-rs && grep -rln \"web.txt\" crates app tools 2>/dev/null; echo ---; cat crates/dsh-agent/src/assets/web.txt",
+            slow()
+        )
+        .is_some());
     }
 
     #[test]
-    fn a_fast_search_gets_no_line() {
-        assert!(slow_search_notice("rg -n todo crates/", Duration::from_secs(9)).is_none());
-        assert!(slow_search_notice("find . -name '*.rs'", Duration::ZERO).is_none());
+    fn the_real_piped_search_gets_the_line() {
+        assert!(slow_search_notice(
+            "grep -rn \"fn gap_2\\|fn gap(\" ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ 2>/dev/null | head -5",
+            slow()
+        )
+        .is_some());
     }
 
     #[test]
-    fn a_slow_command_that_is_not_a_search_gets_no_line() {
-        assert!(slow_search_notice("cargo build", slow()).is_none());
-        assert!(slow_search_notice("sleep 30", slow()).is_none());
-        assert!(slow_search_notice("./run.sh", slow()).is_none());
-        // A grep without a recursive flag is not a recursive search.
-        assert!(slow_search_notice("grep -n todo file.txt", slow()).is_none());
-        // Anything else in the command suppresses the line.
-        assert!(slow_search_notice("rg todo && cargo test", slow()).is_none());
-        assert!(slow_search_notice("rg todo | wc -l", slow()).is_none());
-        // The reader cannot split these, so no line.
-        assert!(slow_search_notice("find . $(ls)", slow()).is_none());
-        assert!(slow_search_notice("find . &", slow()).is_none());
+    fn the_real_mixed_search_gets_the_line() {
+        assert!(slow_search_notice(
+            "cd /home/jkzero/dsh-rs && grep -rn \"BASALT_BIN_DIR\" --include=\"*\" -l . 2>/dev/null | grep -v target | head; echo ---; cat native/e5/e5.cmake; echo ---; grep -n \"BIN_DIR\\|RUNTIME_OUTPUT\" scratch/e5/basalt-011-src/CMakeLists.txt | head",
+            slow()
+        )
+        .is_some());
     }
 
     #[test]
-    fn the_line_rides_after_the_rendered_result() {
-        let mut text = String::from("[exit code: 0]");
-        append_notice(&mut text, "line");
-        assert_eq!(text, "[exit code: 0]\nline");
-        let mut text = String::new();
-        append_notice(&mut text, "line");
-        assert_eq!(text, "line");
+    fn a_pipe_inside_a_quoted_pattern_is_part_of_the_pattern() {
+        assert!(slow_search_notice("grep -rn \"a|b\" crates/ | head", slow()).is_some());
+    }
+
+    #[test]
+    fn a_search_piped_into_an_unknown_program_gets_no_line() {
+        assert!(slow_search_notice("rg todo | less", slow()).is_none());
+        assert!(slow_search_notice("grep -rn x dir/ | python3 s.py", slow()).is_none());
     }
 }

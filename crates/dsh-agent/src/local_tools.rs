@@ -622,8 +622,9 @@ impl LocalTools {
         } else {
             None
         };
-        // Whether the call settled clean: the notice only rides a zero exit.
-        let settled = matches!(exit, Exit::Code(0));
+        // Whether the call settled for the notice: a zero exit, or exit 1
+        // from a search that found nothing. Any other exit carries no line.
+        let noticed = matches!(exit, Exit::Code(0) | Exit::Code(1));
         let mut text = render_bash(&BashResult {
             stdout: Stream {
                 text: &result.stdout.text,
@@ -644,10 +645,11 @@ impl LocalTools {
             stopped: None,
             denied_mode,
         });
-        // The slow-search notice: a call that ran nothing but a recursive
-        // search for 10 s or more carries one last line. A call that failed
-        // for another reason, timed out or was denied never does.
-        if settled
+        // The slow-search notice: a call that ran only recursive searches
+        // joined by quick programs for 10 s or more carries one last line.
+        // A call that failed for another reason, timed out or was denied
+        // never does.
+        if noticed
             && !result.timed_out
             && denied_mode.is_none()
             && let Some(line) = search_notice::slow_search_notice(&plan.command, started.elapsed())
@@ -805,8 +807,9 @@ impl LocalTools {
                 None => Exit::Code(0),
             }
         };
-        // Whether the call settled clean: the notice only rides a zero exit.
-        let settled = matches!(exit, Exit::Code(0));
+        // Whether the call settled for the notice: a zero exit, or exit 1
+        // from a search that found nothing. Any other exit carries no line.
+        let noticed = matches!(exit, Exit::Code(0) | Exit::Code(1));
         let mut text = render_bash(&BashResult {
             stdout: Stream {
                 text: &out.text,
@@ -824,9 +827,9 @@ impl LocalTools {
             denied_mode,
         });
         // The slow-search notice, on the same rule as
-        // [`Self::bash_foreground`]: a settled job that failed for another
-        // reason or was denied never carries it.
-        if settled
+        // [`Self::bash_foreground`]: a job that failed for another reason
+        // or was denied never carries it.
+        if noticed
             && denied_mode.is_none()
             && let Some(line) = search_notice::slow_search_notice(&plan.command, took)
         {
