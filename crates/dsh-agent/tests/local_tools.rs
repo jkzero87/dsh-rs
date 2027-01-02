@@ -11,7 +11,7 @@ use dsh_llm::{Block, Turn};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1389,4 +1389,78 @@ fn a_plain_escalated_command_is_not_touched_by_the_first_try() {
         outcome.content,
         "Error: the user rejected escalating this command to \"danger-full-access\"; it stays denied, so stop and explain instead of working around it"
     );
+}
+
+/// The repeat notice at the two bash result sites: a fake `cargo` first in
+/// PATH reports a failed run ("test result: FAILED", exit 1) or a passing
+/// one ("test result: ok", exit 0). Five failed runs in a row of one test
+/// command give the notice line once, at the fifth; a pass in between puts
+/// the count back to 0. The env is captured at construction, so the fake
+/// folder goes into PATH before `LocalTools::new`.
+#[test]
+#[ignore = "needs systemd-run and bwrap"]
+fn live_bash_repeat_notice_at_the_fifth_failure() {
+    let dir = workspace("repeat-notice");
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).expect("bin folder");
+    let cargo = bin.join("cargo");
+    fs::write(
+        &cargo,
+        "#!/bin/sh\nif [ -f \"$FAKE_CARGO_PASS\" ]; then\n  echo \"test result: ok. 1 passed\"\n  exit 0\nfi\necho \"test result: FAILED. 1 failed\"\nexit 1\n",
+    )
+    .expect("fake cargo script");
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).expect("fake cargo executable");
+    let pass = dir.join("pass-marker");
+    let old_path = std::env::var("PATH").expect("PATH is set");
+    unsafe {
+        std::env::set_var("FAKE_CARGO_PASS", &pass);
+        std::env::set_var("PATH", format!("{}:{}", bin.display(), old_path));
+    }
+    let command = "cargo test --offline -p fake --test fake_test early_write";
+    let mut tools = LocalTools::new(dir.to_path_buf());
+    // Five failed runs in a row: the line comes once, at the fifth.
+    for i in 1..=5 {
+        let out = bash(&mut tools, command);
+        if i < 5 {
+            assert!(
+                !out.contains("This test has now failed"),
+                "run {i} carries no line: {out}"
+            );
+        } else {
+            assert!(
+                out.contains("This test has now failed 5 times in a row"),
+                "the fifth run carries the line: {out}"
+            );
+            assert_eq!(
+                out.matches("This test has now failed").count(),
+                1,
+                "the line comes once: {out}"
+            );
+        }
+    }
+    // A passing run in between puts the count back to 0.
+    fs::write(&pass, "").expect("pass marker");
+    let out = bash(&mut tools, command);
+    assert!(out.contains("test result: ok"), "the passing run ran: {out}");
+    assert!(!out.contains("This test has now failed"), "a pass carries no line: {out}");
+    fs::remove_file(&pass).expect("remove pass marker");
+    // Four failed runs after the pass carry no line; the fifth does.
+    for i in 1..=5 {
+        let out = bash(&mut tools, command);
+        if i < 5 {
+            assert!(
+                !out.contains("This test has now failed"),
+                "run {i} carries no line: {out}"
+            );
+        } else {
+            assert!(
+                out.contains("This test has now failed 5 times in a row"),
+                "the fifth run carries the line again: {out}"
+            );
+        }
+    }
+    unsafe {
+        std::env::set_var("PATH", old_path);
+        std::env::remove_var("FAKE_CARGO_PASS");
+    }
 }

@@ -180,6 +180,7 @@ use crate::snapshot::{Snapshotter, SNAPSHOT_TIMEOUT};
 use crate::todo::{deployed_reminder_config, TodoState};
 use crate::notebook::Notebook;
 use crate::pairturn::{PairLine, PairRun, run_pair_turn};
+use crate::repeat_notice::RepeatRuns;
 use crate::todo_tools::TodoTools;
 use crate::{Message, RequestHead, ToolCall};
 use dsh_guard::driver::system_change;
@@ -3253,6 +3254,11 @@ struct SessionRuntime {
     /// lives with the session, shared with every turn's tools wrapper; the
     /// job list belongs to the session, never to a turn.
     jobs: Rc<RefCell<JobRegistry>>,
+    /// The session's repeat counter for the bash results: shared with every
+    /// turn's tools wrapper, so the count of failed runs of a test key
+    /// counts across turns. Fresh at the start of every session; the resume
+    /// piece counts on from the log's bash calls and results.
+    repeat_runs: Rc<RefCell<RepeatRuns>>,
     /// The estimate basis of the session's last turn (STEP 3): the last
     /// priced response's usage and the request offset it answered. A later
     /// `/compact` prices its figures with it; `None` when no response has
@@ -4168,6 +4174,9 @@ fn ensure_runtime<'a>(
                 // background job. The owner is the session id, the way dsh's
                 // registry keys a session's jobs.
                 jobs: Rc::new(RefCell::new(JobRegistry::new(session_id.to_string()))),
+                // The session's repeat counter: fresh at the start of the
+                // session; the resume piece counts on from the log.
+                repeat_runs: Rc::new(RefCell::new(RepeatRuns::new())),
                 // STEP 3: a session starts without a priced basis; its first
                 // turn's last priced response fills it in.
                 last_basis: None,
@@ -4422,6 +4431,9 @@ fn resume_session(
             // The job registry: a resumed session starts with an empty list —
             // dsh's jobs never survive a restart, so nothing replays here.
             jobs: Rc::new(RefCell::new(JobRegistry::new(session_id.to_string()))),
+            // The repeat counter starts fresh here; the resume piece counts
+            // on from the log's bash calls and results.
+            repeat_runs: Rc::new(RefCell::new(RepeatRuns::new())),
             // STEP 3: a session starts without a priced basis; its first
             // turn's last priced response fills it in.
             last_basis: None,
@@ -4706,7 +4718,10 @@ fn run_turn(
     // (2026-12-21 task): with it off the wrapper hands the loop no text and
     // every request stays byte-identical.
     let mut local = LocalTools::with_approver(cwd, approver, true)
-        .with_interrupt_flag(Arc::clone(&session_flag));
+        .with_interrupt_flag(Arc::clone(&session_flag))
+        // The session's repeat counter: one per session, so the count of
+        // failed runs of a test key counts across turns.
+        .with_repeat_runs(Rc::clone(&runtime.repeat_runs));
     if config.background_jobs {
         local = local.with_jobs(Rc::clone(&runtime.jobs));
     }

@@ -57,6 +57,7 @@ use crate::escalation;
 use crate::forget::FOLD_NOTE_START;
 use crate::jobs::{JobExit, JobRegistry};
 use crate::read_output::render_read;
+use crate::repeat_notice::{RepeatRuns, test_key};
 use crate::search_notice;
 use crate::ToolCall;
 
@@ -141,6 +142,11 @@ pub struct LocalTools {
     /// warning and the search instruction as an error. A later call of the
     /// same kind goes on as today.
     system_changes_seen: Vec<dsh_guard::driver::SystemChange>,
+    /// The session's repeat counter for the bash results: one
+    /// [`RepeatRuns`] per session, shared by every turn's tool set, so the
+    /// count of failed runs of a test key counts across turns. The exec
+    /// runs and the tests hold a fresh one; `serve` clones the session's.
+    repeat_runs: Rc<RefCell<RepeatRuns>>,
 }
 
 /// A validated `bash` call: everything the run needs after validation,
@@ -236,6 +242,7 @@ impl LocalTools {
             images_dir: None,
             protect_dir: None,
             system_changes_seen: Vec::new(),
+            repeat_runs: Rc::new(RefCell::new(RepeatRuns::new())),
         }
     }
 
@@ -278,6 +285,15 @@ impl LocalTools {
     /// judge. See the field.
     pub fn with_protect_dir(mut self, dir: PathBuf) -> Self {
         self.protect_dir = Some(dir);
+        self
+    }
+
+    /// With the session's repeat counter (`serve` clones the session's
+    /// `RepeatRuns` here): the count of failed runs of a test key lives with
+    /// the session, not with a turn, so a compaction or a second turn keeps
+    /// counting. The tests and the exec runs keep the fresh one.
+    pub fn with_repeat_runs(mut self, runs: Rc<RefCell<RepeatRuns>>) -> Self {
+        self.repeat_runs = runs;
         self
     }
 
@@ -625,6 +641,13 @@ impl LocalTools {
         // Whether the call settled for the notice: a zero exit, or exit 1
         // from a search that found nothing. Any other exit carries no line.
         let noticed = matches!(exit, Exit::Code(0) | Exit::Code(1));
+        // The exit code the repeat notice sees, taken before `exit` rides
+        // into the render: `Exit::Code` only, since a pipe often hides the
+        // exit code and a signal carries none.
+        let repeat_code = match &exit {
+            Exit::Code(code) => Some(*code),
+            Exit::Signal(_) => None,
+        };
         let mut text = render_bash(&BashResult {
             stdout: Stream {
                 text: &result.stdout.text,
@@ -655,6 +678,17 @@ impl LocalTools {
             && let Some(line) = search_notice::slow_search_notice(&plan.command, started.elapsed())
         {
             search_notice::append_notice(&mut text, &line);
+        }
+        // The repeat notice: a test command whose key repeats carries the
+        // line at the 5th failed run in a row and every 5th after, on every
+        // settled result whatever the exit code; a run that passed puts the
+        // key back to 0.
+        if let Some(key) = test_key(&plan.command) {
+            if let Some(failed) = run_outcome(&text, repeat_code)
+                && let Some(line) = self.repeat_runs.borrow_mut().note(&key, failed)
+            {
+                search_notice::append_notice(&mut text, &line);
+            }
         }
         // A ran call is never an error, whatever it printed: non-zero exits
         // and sandbox denials are reported, not errored (dsh's rule).
@@ -810,6 +844,12 @@ impl LocalTools {
         // Whether the call settled for the notice: a zero exit, or exit 1
         // from a search that found nothing. Any other exit carries no line.
         let noticed = matches!(exit, Exit::Code(0) | Exit::Code(1));
+        // The exit code the repeat notice sees, taken before `exit` rides
+        // into the render: `Exit::Code` only, as in [`Self::bash_foreground`].
+        let repeat_code = match &exit {
+            Exit::Code(code) => Some(*code),
+            Exit::Signal(_) => None,
+        };
         let mut text = render_bash(&BashResult {
             stdout: Stream {
                 text: &out.text,
@@ -834,6 +874,15 @@ impl LocalTools {
             && let Some(line) = search_notice::slow_search_notice(&plan.command, took)
         {
             search_notice::append_notice(&mut text, &line);
+        }
+        // The repeat notice, on the same rule as [`Self::bash_foreground`]:
+        // every settled result carries it, whatever the exit code.
+        if let Some(key) = test_key(&plan.command) {
+            if let Some(failed) = run_outcome(&text, repeat_code)
+                && let Some(line) = self.repeat_runs.borrow_mut().note(&key, failed)
+            {
+                search_notice::append_notice(&mut text, &line);
+            }
         }
         text
     }
@@ -1586,6 +1635,30 @@ impl LocalTools {
         }
         path.to_string()
     }
+}
+
+/// Whether a settled run of a test command failed, passed, or does not
+/// count: `Some(true)` when the text holds a failure marker
+/// ("test result: FAILED", "panicked at", "error: could not compile" or
+/// "error[E") or the exit code is `Some` and not zero (a pipe often hides
+/// the exit code); `Some(false)` when the text holds "test result: ok" and
+/// none of those markers; `None` with neither — a run that counted neither,
+/// never counted.
+pub fn run_outcome(text: &str, exit_code: Option<i32>) -> Option<bool> {
+    let failed = text.contains("test result: FAILED")
+        || text.contains("panicked at")
+        || text.contains("error: could not compile")
+        || text.contains("error[E");
+    if failed {
+        return Some(true);
+    }
+    if exit_code.is_some_and(|code| code != 0) {
+        return Some(true);
+    }
+    if text.contains("test result: ok") {
+        return Some(false);
+    }
+    None
 }
 
 impl Tools for LocalTools {
