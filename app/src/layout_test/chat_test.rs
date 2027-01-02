@@ -378,6 +378,121 @@ async fn tool_and_reasoning_rows_stay_visually_adjacent(cx: &mut TestAppContext)
     }
 }
 
+/// Tool call time piece 2: epoch milliseconds `millis` before now — a
+/// made-up start time for a running call, so the draw measures a fixed
+/// duration whatever the wall clock says.
+fn ms_ago(millis: u64) -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_millis() as u64
+        - millis
+}
+
+/// Tool call time piece 2: the time text sits at the tool row's right end
+/// — muted, inside the row, and never covering the command: the argument
+/// (flex_1, ellipsis) is cut before it. Fixed made-up times: the first
+/// call started 12 s ago, so the draw measures "12 s" whatever the wall
+/// clock says; the second call started 4 s ago and draws no time. The row
+/// itself stays inside the window, so the command is cut, not overflowing.
+async fn check_tool_time_at_right_end(cx: &mut TestAppContext, width: f32) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, width, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            let command = format!(
+                "grep -rn \"{}\" crates/ app/ 2>/dev/null | head",
+                "fn target_env".repeat(40)
+            );
+            let st = view.active_state_mut().unwrap();
+            for started_at_ms in [12_000u64, 4_000] {
+                st.items.push(Item {
+                    kind: ItemKind::ToolCall,
+                    text: String::new(),
+                    tool: Some(ToolInfo {
+                        name: "bash".into(),
+                        args: command.clone(),
+                        status: ToolStatus::Running,
+                        result_note: None,
+                        background: false,
+                        job: None,
+                        file: None,
+                        edit: None,
+                        started_at: Some(ms_ago(started_at_ms)),
+                        duration_ms: None,
+                    }),
+                    open: false,
+                    approval: None,
+                    changes: None,
+                    time: None,
+                });
+            }
+            view.scroller.update(cx, |s, cx| s.append(2, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let bounds = capture.borrow();
+    let row = bounds
+        .get("row-0")
+        .cloned()
+        .expect("no bounds captured for row 0");
+    let arg = bounds
+        .get("tool-arg-0")
+        .cloned()
+        .expect("no bounds captured for the argument");
+    let time = bounds
+        .get("tool-time-0")
+        .cloned()
+        .expect("no bounds captured for the time");
+    // The 12 s time is drawn, inside the row, and at its right end: the
+    // argument ends at or before it, and it ends at or before the row.
+    assert!(
+        time.size.width > px(0.),
+        "the 12 s time collapsed to zero size: {time:?}"
+    );
+    assert!(
+        time.origin.x + time.size.width <= row.origin.x + row.size.width + px(0.5),
+        "the time leaves the row at {width} px: time {time:?}, row {row:?}"
+    );
+    assert!(
+        arg.origin.x + arg.size.width <= time.origin.x + px(0.5),
+        "the time covers the command at {width} px: arg {arg:?}, time {time:?}"
+    );
+    // The row stays inside the window: the command is cut before the time,
+    // never pushed past the edge.
+    assert!(
+        row.origin.x + row.size.width <= px(width) + px(0.5),
+        "the row overflows the {width} px window: {row:?}"
+    );
+    // The second call runs under 5 s: its time div draws nothing.
+    let time2 = bounds
+        .get("tool-time-1")
+        .cloned()
+        .expect("no bounds captured for the second row's time");
+    assert_eq!(
+        time2.size.width,
+        px(0.),
+        "a call running under 5 s draws no time: {time2:?}"
+    );
+}
+
+#[gpui_kit::test]
+async fn tool_time_sits_inside_the_row_at_1000_px(cx: &mut TestAppContext) {
+    check_tool_time_at_right_end(cx, 1000.).await;
+}
+
+#[gpui_kit::test]
+async fn tool_time_cuts_the_command_at_600_px(cx: &mut TestAppContext) {
+    check_tool_time_at_right_end(cx, 600.).await;
+}
+
 /// The 2026-12-26 task: no loop alive while the needle is still — the
 /// loop exits at its next wake when no turn runs and the needle rests on
 /// its target (`abs(target - x) < 0.3` and `abs(v) < 0.5`).

@@ -346,6 +346,11 @@ impl ChatView {
             // range. No file is read while the row is drawn. Rows
             // without an edit carry None, as every other caller does.
             let edit = tool.edit.clone();
+            // Tool call time piece 2: layout probes (layout_test) for the
+            // argument and the time at the row's right end, so the tests
+            // can measure that the time never covers the command.
+            let arg_probe_key = addr.element_id("tool-arg");
+            let time_probe_key = addr.element_id("tool-time");
             let argument_row: AnyElement = match file {
                 Some((file_path, line)) => div()
                     .flex_1()
@@ -367,6 +372,12 @@ impl ChatView {
                             }
                         }
                     })
+                    .on_prepaint({
+                        let probe = self.bounds_probe.clone();
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert(arg_probe_key.clone(), bounds);
+                        }
+                    })
                     .into_any_element(),
                 None => div()
                     .flex_1()
@@ -375,8 +386,42 @@ impl ChatView {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .child(argument)
+                    .on_prepaint({
+                        let probe = self.bounds_probe.clone();
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert(arg_probe_key, bounds);
+                        }
+                    })
                     .into_any_element(),
             };
+            // Tool call time piece 2: the time text at the row's right end
+            // — muted, and never shrunk, so the command (flex_1, ellipsis)
+            // is cut before it. A running call measures at draw time: the
+            // window's 1 Hz tick (main.rs `ensure_tick`, alive only while a
+            // turn runs) redraws the row once per second, and no timer of
+            // its own is added — with nothing running nothing redraws. An
+            // ended call carries its duration in the state and never reads
+            // the clock. `tool_time_text` gives nothing under 5 s: the div
+            // then draws an empty child, zero size.
+            let now_ms = if tool.duration_ms.is_none() {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_millis() as u64)
+            } else {
+                None
+            };
+            let time_element = div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_color(theme::nn_dim_ink())
+                .on_prepaint({
+                    let probe = self.bounds_probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert(time_probe_key, bounds);
+                    }
+                })
+                .child(state::tool_time_text(tool, now_ms).unwrap_or_default());
             let probe_key = addr.row_probe();
             // Layout probe (layout_test): see the reasoning row.
             div()
@@ -407,7 +452,8 @@ impl ChatView {
                                 .flex_shrink_0()
                                 .child(format!("{} ", tool.name)),
                         )
-                        .child(argument_row),
+                        .child(argument_row)
+                        .child(time_element),
                 ).into_any_element()
     }
 
