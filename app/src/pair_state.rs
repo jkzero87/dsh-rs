@@ -30,6 +30,9 @@ pub struct AgentStep {
     pub agent: String,
     pub task: Option<usize>,
     pub word: String,
+    /// The step began the piece early: a write on top of the other
+    /// agent's unfinished work. Read from `early` in `pair/step`.
+    pub early: bool,
     pub title: String,
     /// The turn the step opened in — [`ChatState::current_turn`] at open
     /// time. The dock's times and averages count the current turn's steps
@@ -194,6 +197,7 @@ impl crate::state::ChatState {
         agent: &str,
         task: Option<usize>,
         word: &str,
+        early: bool,
         title: &str,
         ch: &mut Changes,
     ) -> usize {
@@ -219,6 +223,7 @@ impl crate::state::ChatState {
             agent: agent.to_string(),
             task,
             word: word.to_string(),
+            early,
             title: title.to_string(),
             turn: self.current_turn,
             start: self.last_event_millis,
@@ -328,6 +333,7 @@ impl crate::state::ChatState {
             return;
         };
         let started = data.get("started").and_then(Value::as_bool).unwrap_or(false);
+        let early = data.get("early").and_then(Value::as_bool).unwrap_or(false);
         let task = data.get("task").and_then(Value::as_u64).map(|n| n as usize);
         let title = data.get("title").and_then(Value::as_str).unwrap_or_default();
         if started {
@@ -336,7 +342,7 @@ impl crate::state::ChatState {
                     self.set_todo_status(task, TodoStatus::InProgress, ch);
                 }
             }
-            self.open_agent_step(agent, task, word, title, ch);
+            self.open_agent_step(agent, task, word, early, title, ch);
         } else {
             self.close_agent_step_for(agent, task, ch);
             if word == "join" {
@@ -420,7 +426,7 @@ impl crate::state::ChatState {
                     return;
                 }
                 let (word, title) = implicit_step(agent);
-                self.open_agent_step(agent, None, word, title, ch)
+                self.open_agent_step(agent, None, word, false, title, ch)
             }
         };
         if let Some(step) = self.pair_steps.get_mut(&index) {
@@ -462,7 +468,7 @@ impl crate::state::ChatState {
                     return None;
                 }
                 let (word, title) = implicit_step(agent);
-                self.open_agent_step(agent, None, word, title, &mut ch)
+                self.open_agent_step(agent, None, word, false, title, &mut ch)
             }
         };
         let (inner_ch, effect) = match self.pair_steps.get_mut(&index) {

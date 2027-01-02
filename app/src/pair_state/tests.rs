@@ -1377,3 +1377,55 @@ fn the_ahead_step_makes_the_agent_zone_show_ahead() {
     assert_eq!(agent_now_word(&st, "A", now), "ahead");
     assert_ne!(agent_now_word(&st, "B", now), "ahead");
 }
+
+#[test]
+fn the_early_write_step_changes_nothing_in_the_task_list_the_letter_and_the_times() {
+    // Two runs of the same turn: B writes piece 0, A begins piece 1
+    // early on top of B's unfinished work. One run carries `"early":
+    // true` on A's write step, the other does not: the task list, the
+    // letters and the times are equal.
+    let run = |with_early: bool| {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(env(150, "pair/plan", json!({ "tasks": [{ "title": "one" }, { "title": "two" }] }))));
+        st.apply(AppMsg::Event(pair_step(200, "B", 0, "one", "write", true)));
+        if with_early {
+            st.apply(AppMsg::Event(env(300, "pair/step", json!({
+                "agent": "A", "task": 1, "title": "two", "step": "write", "started": true, "early": true,
+            }))));
+        } else {
+            st.apply(AppMsg::Event(pair_step(300, "A", 1, "two", "write", true)));
+        }
+        st.apply(AppMsg::Event(pair_step(400, "A", 1, "two", "write", false)));
+        st.apply(AppMsg::Event(pair_step(500, "B", 0, "one", "write", false)));
+        st.apply(AppMsg::Event(env(600, "turn/end", json!({ "reason": { "kind": "completed" } }))));
+        st
+    };
+    let with = run(true);
+    let without = run(false);
+    // The early step is a write like any other: same todo status, same
+    // letter, same times.
+    assert_eq!(with.todos, without.todos);
+    let piece_with = piece_time(&with, 1);
+    let piece_without = piece_time(&without, 1);
+    assert_eq!(piece_with, piece_without);
+    assert_eq!(
+        piece_with.map(|(agent, _time, running)| (agent, running)),
+        Some(("A".to_string(), false))
+    );
+    // The times: the ended rows' fields equal, A at its write's 100 ms
+    // and B at its write's 300 ms.
+    let rows_with = ended_pair_rows(&with);
+    let rows_without = ended_pair_rows(&without);
+    assert_eq!(rows_with.len(), 2);
+    for (w, wo) in rows_with.iter().zip(rows_without.iter()) {
+        assert_eq!(w.agent, wo.agent);
+        assert_eq!(w.now_word, wo.now_word);
+        assert_eq!(w.now_elapsed, wo.now_elapsed);
+        assert_eq!(w.avg, wo.avg);
+    }
+    assert_eq!(rows_with[0].agent, "A");
+    assert_eq!(rows_with[0].now_elapsed, Duration::from_millis(100));
+    assert_eq!(rows_with[1].agent, "B");
+    assert_eq!(rows_with[1].now_elapsed, Duration::from_millis(300));
+}
