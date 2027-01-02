@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 
 use crate::notebook::{Segment, split_command};
+use crate::{Message, local_tools};
 
 /// The failed runs in a row that bring the notice: the 5th and every 5th.
 const NOTICE_EVERY: usize = 5;
@@ -161,9 +162,74 @@ impl RepeatRuns {
     }
 }
 
+/// The exit code of a rendered bash result: the "[exit code: N]" marker
+/// when the text carries one, 0 when not (the writer puts the marker on
+/// non-zero exits only, [`crate::bash_output`]).
+fn result_exit_code(text: &str) -> i32 {
+    const MARKER: &str = "[exit code: ";
+    if let Some(start) = text.find(MARKER) {
+        let rest = &text[start + MARKER.len()..];
+        let end = rest.find(']').unwrap_or(rest.len());
+        if let Ok(code) = rest[..end].parse::<i32>() {
+            return code;
+        }
+    }
+    0
+}
+
+/// Seeds a resumed session's counter from its replayed log: walks the
+/// messages in order, and for every `bash` tool call whose command holds a
+/// test key, feeds [`RepeatRuns::note`] the outcome of the tool result with
+/// the same call id, classified by [`crate::local_tools::run_outcome`] (the
+/// exit code is the "[exit code: N]" marker when the rendered text carries
+/// one, 0 when not). Nothing is appended; the counts continue, so a
+/// compaction or a restart does not put the count back to 0.
+pub fn seed(repeat: &mut RepeatRuns, messages: &[Message]) {
+    // The results by call id: a result always follows its call.
+    let mut results: HashMap<&str, &str> = HashMap::new();
+    for message in messages {
+        if let Message::ToolResult {
+            content,
+            tool_call_id,
+        } = message
+        {
+            results.insert(tool_call_id.as_str(), content.as_str());
+        }
+    }
+    for message in messages {
+        let Message::Assistant { tool_calls, .. } = message else {
+            continue;
+        };
+        for call in tool_calls {
+            if call.name != "bash" {
+                continue;
+            }
+            let command = serde_json::from_str::<serde_json::Value>(&call.arguments).ok().and_then(
+                |args| {
+                    args.get("command")
+                        .and_then(serde_json::Value::as_str)
+                        .map(String::from)
+                },
+            );
+            let Some(key) = command.as_deref().and_then(test_key) else {
+                continue;
+            };
+            if let Some(failed) = results
+                .get(call.id.as_str())
+                .and_then(|content| {
+                    local_tools::run_outcome(content, Some(result_exit_code(content)))
+                })
+            {
+                repeat.note(&key, failed);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ToolCall;
 
     const CMD_A: &str = "cd /home/jkzero/dsh-pair-home/b && timeout 40 cargo test --offline -p dsh-pair --test pair two_early_writes_in_a_chain -- --nocapture 2>&1 | grep -E \"panicked\" | head -30";
     const CMD_B: &str = "cd /home/jkzero/dsh-pair-home/b && timeout 60 cargo test --offline -p dsh-pair --test pair two_early_writes_in_a_chain 2>&1 | tail -8";
@@ -225,5 +291,40 @@ mod tests {
         assert!(runs.note("one", true).is_some());
         // "two" is at 4: its own 5th failure gives the line, not "one"'s.
         assert!(runs.note("two", true).is_some());
+    }
+
+    /// One failed `bash` run of `CMD_A` in the log: the assistant call, then
+    /// its result with the failure marker and an exit code.
+    fn failed_run(id: &str) -> Vec<Message> {
+        vec![
+            Message::Assistant {
+                content: None,
+                reasoning_content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: id.to_string(),
+                    name: "bash".to_string(),
+                    arguments: serde_json::json!({"command": CMD_A}).to_string(),
+                }],
+            },
+            Message::ToolResult {
+                content: "test result: FAILED. 0 passed; 1 failed; 0 ignored\n[exit code: 101]"
+                    .to_string(),
+                tool_call_id: id.to_string(),
+            },
+        ]
+    }
+
+    #[test]
+    fn a_resumed_log_counts_on() {
+        let key = test_key(CMD_A).expect("a key");
+        let mut messages = Vec::new();
+        for i in 0..4 {
+            messages.extend(failed_run(&format!("call-{i}")));
+        }
+        let mut runs = RepeatRuns::default();
+        seed(&mut runs, &messages);
+        // The log holds four failed runs of the key; the fifth gives the
+        // notice — and only the fifth, so the seed counted exactly four.
+        assert!(runs.note(&key, true).is_some());
     }
 }

@@ -174,13 +174,13 @@ use crate::forget::CardKind;
 use crate::jobs::JobRegistry;
 use crate::live::{self, LiveSummarizer, TimedTools};
 use crate::local_tools::LocalTools;
+use crate::repeat_notice::{RepeatRuns, seed};
 use crate::session_log::{AttachOptions, SessionWriter, WriterOptions, resolve_root};
 use crate::session_store;
 use crate::snapshot::{Snapshotter, SNAPSHOT_TIMEOUT};
 use crate::todo::{deployed_reminder_config, TodoState};
 use crate::notebook::Notebook;
 use crate::pairturn::{PairLine, PairRun, run_pair_turn};
-use crate::repeat_notice::RepeatRuns;
 use crate::todo_tools::TodoTools;
 use crate::{Message, RequestHead, ToolCall};
 use dsh_guard::driver::system_change;
@@ -3254,10 +3254,10 @@ struct SessionRuntime {
     /// lives with the session, shared with every turn's tools wrapper; the
     /// job list belongs to the session, never to a turn.
     jobs: Rc<RefCell<JobRegistry>>,
-    /// The session's repeat counter for the bash results: shared with every
-    /// turn's tools wrapper, so the count of failed runs of a test key
-    /// counts across turns. Fresh at the start of every session; the resume
-    /// piece counts on from the log's bash calls and results.
+    /// The session's repeat-run counter (repeat notice): counts the failed
+    /// runs of each test key in a row; lives with the session, shared with
+    /// every turn's tools wrapper, seeded from the replayed log on resume,
+    /// so a compaction or a restart does not put the count back to 0.
     repeat_runs: Rc<RefCell<RepeatRuns>>,
     /// The estimate basis of the session's last turn (STEP 3): the last
     /// priced response's usage and the request offset it answered. A later
@@ -4174,8 +4174,8 @@ fn ensure_runtime<'a>(
                 // background job. The owner is the session id, the way dsh's
                 // registry keys a session's jobs.
                 jobs: Rc::new(RefCell::new(JobRegistry::new(session_id.to_string()))),
-                // The session's repeat counter: fresh at the start of the
-                // session; the resume piece counts on from the log.
+                // The session's repeat-run counter: a new session starts at
+                // zero failed runs of every key.
                 repeat_runs: Rc::new(RefCell::new(RepeatRuns::default())),
                 // STEP 3: a session starts without a priced basis; its first
                 // turn's last priced response fills it in.
@@ -4332,6 +4332,11 @@ fn resume_session(
             return;
         }
     };
+    // The repeat counter, seeded from the replayed bash calls and results:
+    // a compaction or a restart does not put the count back to 0.
+    let mut repeat_runs = RepeatRuns::default();
+    seed(&mut repeat_runs, &replay.messages);
+    let repeat_runs = Rc::new(RefCell::new(repeat_runs));
     // The writer: append mode, the seq continues after the last event, and
     // the log's file lock is taken. A log another process holds open is an
     // error, not a second writer.
@@ -4431,9 +4436,9 @@ fn resume_session(
             // The job registry: a resumed session starts with an empty list —
             // dsh's jobs never survive a restart, so nothing replays here.
             jobs: Rc::new(RefCell::new(JobRegistry::new(session_id.to_string()))),
-            // The repeat counter starts fresh here; the resume piece counts
-            // on from the log's bash calls and results.
-            repeat_runs: Rc::new(RefCell::new(RepeatRuns::default())),
+            // The repeat-run counter: seeded from the log's bash calls and
+            // results, so the counts continue across the resume.
+            repeat_runs,
             // STEP 3: a session starts without a priced basis; its first
             // turn's last priced response fills it in.
             last_basis: None,
