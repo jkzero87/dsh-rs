@@ -336,10 +336,15 @@ pub(crate) fn clamp_title(title: &str, line_width: f32, measure: impl Fn(char) -
     let (cut_seg, cut_off) = line1_end.unwrap_or((0, 0));
     let l1_end = segs[..cut_seg].iter().map(|s| s.text.len()).sum::<usize>() + cut_off;
     let cut_pos;
-    if cut_off > 0 {
-        // Line 1 ended inside segment cut_seg: its characters continue on
-        // line 2 up to the budget; when the segment ends there, the
-        // segments after it can join while they fit.
+    // Line 1 ended inside segment cut_seg — or the break is at the boundary
+    // before one that does not fit line 2's budget (wider than the line, or
+    // wider than the budget because the ellipsis takes its width): gpui
+    // breaks such a segment between characters just the same, so its
+    // characters continue on line 2 up to the budget; when the segment ends
+    // there, the segments after it can join while they fit. A segment that
+    // does not fit the budget can never end within it, so in that case no
+    // segment after it joins.
+    if cut_off > 0 || segs[cut_seg].width > budget {
         let seg_text = segs[cut_seg].text;
         let mut used2 = 0.;
         let mut end_off = seg_text.len();
@@ -368,11 +373,9 @@ pub(crate) fn clamp_title(title: &str, line_width: f32, measure: impl Fn(char) -
             cut_pos = l1_end + (end_off - cut_off);
         }
     } else {
-        // Whole segments fill line 2 while they fit with the ellipsis; a
-        // segment wider than the line never fits (gpui breaks it between
-        // characters and the ellipsis then pushes it to a third line — the
-        // GPUI wrapper test), so when not even one does, line 2 is empty
-        // and the cut stays at the walk's line-1 break.
+        // The break is at the boundary before a segment that fits line 2's
+        // budget: whole segments fill line 2 while they fit with the
+        // ellipsis.
         let mut used2 = 0.;
         let mut ix = cut_seg;
         while ix < segs.len() {

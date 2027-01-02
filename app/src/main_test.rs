@@ -226,14 +226,17 @@ fn the_sidebar_title_clamps_to_two_lines_at_a_word_with_an_ellipsis() {
     // next word ("pq") no longer fits with the ellipsis.
     assert_eq!(clamp_title("ab x y z pq", line, measure), "ab x y z…");
     // The segment "cdef " is 45 px, wider than the 40 px line, so the
-    // count breaks it between characters and line 2 of the count is its
-    // first four. The cut takes no character of it: GPUI's wrapper draws
-    // "ab cde…" in three lines at the 40 px column (the ellipsis pushes
-    // "cde" off line 2) and "ab…" in one, so the clamp keeps "ab…" — the
-    // expectation GPUI supports (the GPUI line-wrapper test,
-    // sidebar_test.rs). The old expectation "ab…" dropped line 2 without
-    // reason; the one 1925a6f put ("ab cde…") GPUI draws as three lines.
-    assert_eq!(clamp_title("ab cdef gh", line, measure), "ab…");
+    // count breaks it between characters. The cut does the same: line 1
+    // ends at the boundary before it, and gpui breaking such a segment
+    // between characters lets line 2 carry its beginning up to the
+    // ellipsis — the budget is 40 − 10 = 30, so "cde" (30 px; "cdf" would
+    // be 40) — and the segment does not end there, so the title ends with
+    // "…". "ab cde" is an exact beginning of the title; gpui's wrapper
+    // draws "ab cde…" as two lines at the 40 px column ("ab " and "cde…",
+    // which is exactly the line). The old expectation "ab…" left line 2
+    // empty: it came from comparing the real font's wrapper with this
+    // fake font's 40 px column.
+    assert_eq!(clamp_title("ab cdef gh", line, measure), "ab cde…");
     // A single word longer than the line is broken between characters:
     // line 1 keeps "abcd", line 2 the continuation up to the ellipsis —
     // "efgh" is 40 px and the budget is 30, so line 2 keeps "efg".
@@ -255,19 +258,22 @@ fn the_sidebar_title_clamps_to_two_lines_at_a_word_with_an_ellipsis() {
     // The path opening the title: gpui breaks after "/", so "/" is a
     // segment of its own and line 1 is just "/" (10 px); "home/" (50 px)
     // is wider than the 40 px line, so the count breaks it between
-    // characters, and the cut takes no character of it — GPUI's wrapper
-    // draws "/hom…" in three lines at the 40 px column, as it does "ab
-    // cde…". The clamp is "/…": an exact beginning of the title, with no
-    // space inserted where the title has none (the 1925a6f expectation
-    // "/ hom…" did; "/home/j…" came from the word walk and gpui draws it
-    // as three lines: "home/" does not fit the 40 px line).
+    // characters — and the cut does the same: line 2 carries its beginning
+    // up to the ellipsis, the budget 30 keeps "hom" ("home" would be 40),
+    // and the segment does not end there, so the title ends with "…".
+    // "/hom" is an exact beginning of the title, with no space inserted
+    // where the title has none; gpui's wrapper draws "/hom…" as two lines
+    // at the 40 px column (its one 50 px segment, broken between
+    // characters: "/hom" and "…"). The old expectation "/…" left line 2
+    // empty: it came from comparing the real font's wrapper with this
+    // fake font's 40 px column.
     assert_eq!(
         clamp_title(
             "/home/jkzero/dsh-rs/crates/dsh-agent/src/main.rs now",
             line,
             measure
         ),
-        "/…"
+        "/hom…"
     );
 }
 

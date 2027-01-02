@@ -150,7 +150,9 @@ use crate::sidebar::clamp_title;
 /// The sidebar clamp under GPUI itself (the clamp-title task): `clamp_title`
 /// cuts a title that does not fit two lines, and a cut title that GPUI's own
 /// line wrapper draws must still take at most two lines — the row's
-/// `line_clamp(2)` cannot hide a third. So each title is clamped at the
+/// `line_clamp(2)` cannot hide a third. A cut title (one ending in "…")
+/// must take exactly two: the walk counted two, and a cut that left line 2
+/// empty or pushed a third line would show here. So each title is clamped at the
 /// title-column widths and handed to GPUI's own wrapper (`wrap_line`, the
 /// wrapper every drawn line goes through) at the sidebar title's real font:
 /// Dosis at weight 700 and the body size (`DOSSIS_FAMILY` + `FontWeight::BOLD`
@@ -196,10 +198,17 @@ fn the_clamped_sidebar_title_wraps_to_at_most_two_lines_under_gpui(
                 .map(|b| b.ix)
                 .collect();
             let lines = breaks.len() + 1;
-            assert!(
-                lines <= 2,
-                "the clamped title takes {lines} lines at width {width}: {clamped:?} breaks at {breaks:?}"
-            );
+            if clamped.ends_with('…') {
+                assert_eq!(
+                    lines, 2,
+                    "the cut title takes {lines} lines at width {width}: {clamped:?} breaks at {breaks:?}"
+                );
+            } else {
+                assert!(
+                    lines <= 2,
+                    "the clamped title takes {lines} lines at width {width}: {clamped:?} breaks at {breaks:?}"
+                );
+            }
         }
     }
 }
