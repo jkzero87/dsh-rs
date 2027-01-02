@@ -41,3 +41,4 @@ HOW TO CUT
 - Tests: at most one or two small ones for each piece, only where they prove something. No reviews.
 - Small work that has only one thing to do is one TASK.
 - Check every path and every name against the code before you answer.
+- Every piece changes at least one file: running tests, measuring or checking is never a piece of its own, it belongs to the piece that changes the code.
