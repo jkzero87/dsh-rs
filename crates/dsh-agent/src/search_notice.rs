@@ -161,4 +161,15 @@ mod tests {
         assert!(slow_search_notice("rg todo | less", slow()).is_none());
         assert!(slow_search_notice("grep -rn x dir/ | python3 s.py", slow()).is_none());
     }
+
+    #[test]
+    fn a_search_with_a_glob_gets_the_line() {
+        assert!(slow_search_notice("grep -rn X app/src/*.rs | head", slow()).is_some());
+        assert!(slow_search_notice("find src/*/ -type f | head", slow()).is_some());
+    }
+
+    #[test]
+    fn a_substitution_gets_no_line() {
+        assert!(slow_search_notice("grep -rn X $(cat files.txt) | head", slow()).is_none());
+    }
 }

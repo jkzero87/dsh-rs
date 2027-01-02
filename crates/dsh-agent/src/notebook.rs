@@ -999,15 +999,23 @@ pub(crate) struct Segment {
     pub(crate) piped: bool,
     /// Its output does not reach the model as it is: a pipe or a redirect.
     pub(crate) diverted: bool,
+    /// One of its words holds a glob character (`*`, `?`, `[`, `]`): the
+    /// word keeps it as plain text.
+    pub(crate) glob: bool,
 }
 
 /// The files a command showed with `sed -n 'A,Bp'`, `cat`, `head` or `tail`,
 /// alone or in a list with `cd` and commands that only print. Anything the
-/// splitter does not know makes the whole answer empty.
+/// splitter does not know, or any glob, makes the whole answer empty.
 pub fn bash_reads(command: &str) -> Vec<BashRead> {
     let Some(segments) = split_command(command) else {
         return Vec::new();
     };
+    // A globbed word names no file the reader can show: nothing comes back,
+    // exactly as when the split fails.
+    if segments.iter().any(|segment| segment.glob) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut dir: Option<String> = None;
     // Whether this segment ran for sure, and succeeded for sure.
@@ -1142,11 +1150,13 @@ pub(crate) fn split_command(command: &str) -> Option<Vec<Segment>> {
                     }
                     return None;
                 }
+                let glob = words.iter().any(|word| word.contains(['*', '?', '[', ']']));
                 segments.push(Segment {
                     words: std::mem::take(&mut words),
                     and,
                     piped,
                     diverted: diverted || is_pipe,
+                    glob,
                 });
                 words.clear();
                 piped = is_pipe;
@@ -1204,7 +1214,7 @@ pub(crate) fn split_command(command: &str) -> Option<Vec<Segment>> {
                 }
                 diverted |= !only_stderr;
             }
-            Some('$' | '`' | '\\' | '(' | ')' | '{' | '}' | '<' | '*' | '?' | '[' | '#' | '!') => {
+            Some('$' | '`' | '\\' | '(' | ')' | '{' | '}' | '<' | '#' | '!') => {
                 return None;
             }
             Some(c) => word.get_or_insert_default().push(c),
@@ -1252,6 +1262,7 @@ mod tests {
             "cat a.rs > b.rs",
             "cat $FILE",
             "cat *.rs",
+            "head -5 src/*.rs",
             "cat <<EOF",
             "sed -i 's/a/b/' a.rs",
             "sed -n '/fn/p' a.rs",
