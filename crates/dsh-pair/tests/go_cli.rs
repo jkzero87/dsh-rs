@@ -2087,3 +2087,258 @@ fn a_failed_resume_goes_on_in_a_new_session() {
         "the resumes are not one under the first session"
     );
 }
+
+// The work ahead with the real worker, behind the "ahead" switch of
+// .dsh-pair.json: one piece, the writer takes it, the free agent works ahead
+// on it with the card of the piece. The fake serve child carries the ahead
+// prompt, whose approval is rejected at once, and whose cut ends it.
+
+/// The plan of the work-ahead tests: one piece, `one` on a.txt, no review.
+/// B writes it; A is free and works ahead on it.
+const AHEAD_PLAN: &str =
+    r#"{"goal":"ship","tasks":[{"title":"one","request":"write a.txt","files":["a.txt"],"minutes":10,"review":false}]}"#;
+
+/// The work-ahead prompt of the record: the one that begins with its first
+/// line; the planner, the coverage and the write prompts begin differently.
+fn ahead_prompts(prompts: &[(String, String)]) -> Vec<(String, String)> {
+    prompts
+        .iter()
+        .filter(|(_, text)| text.starts_with("Another agent is writing a piece of work right now"))
+        .cloned()
+        .collect()
+}
+
+/// "with the switch on, one piece and a free agent, the child gets a prompt
+/// with the card": the ahead prompt carries the plan brief of the piece the
+/// other agent writes and the word "none" under PIECES THAT WAIT FOR THAT
+/// ONE; its frames go on the wire with the id of that piece; the run ends
+/// ok and the final text has the line of the work ahead.
+#[test]
+fn with_the_switch_on_the_free_agent_gets_the_card_of_the_piece() {
+    let t = Temp::new("ahead-card");
+    std::fs::write(t.repo().join(".dsh-pair.json"), r#"{"ahead": true}"#).unwrap();
+    let record = t.home().join("sent.jsonl");
+    let out = t
+        .go()
+        .env("FAKE_SERVE_PLAN", AHEAD_PLAN)
+        .env("FAKE_SERVE_RECORD", &record)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "go did not end ok: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // The child got the prompt with the card of the piece: the brief of the
+    // plan under THE CARD OF THE OTHER AGENT, and "none" where no task
+    // waits for the piece.
+    let ahead = ahead_prompts(&sent_prompts(&record));
+    assert_eq!(ahead.len(), 1, "not one work-ahead prompt: {ahead:?}");
+    let text = &ahead[0].1;
+    assert!(
+        text.contains("THE CARD OF THE OTHER AGENT (its orders, not yours)\nGOAL OF THE WHOLE PLAN\nship"),
+        "the card is not the brief of the piece: {text}"
+    );
+    assert!(
+        text.contains("YOUR TASK: one\nwrite a.txt"),
+        "the card does not carry the task: {text}"
+    );
+    assert!(
+        text.contains("PIECES THAT WAIT FOR THAT ONE\nnone\n"),
+        "no piece waits for the one: {text}"
+    );
+    // The frames of the child go on the wire like the frames of a piece:
+    // agent A, the id of the piece the other agent writes.
+    let frames = of_kind(&lines, "frame");
+    assert!(
+        frames.iter().any(|f| f["agent"] == "A" && f["task"] == 0 && f["frame"].is_object()),
+        "no frame of the work ahead with the piece id: {frames:?}"
+    );
+    // The run ends ok and the final text has the line of the work ahead,
+    // after the line of the piece.
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    let text = finals[0]["text"].as_str().unwrap_or_else(|| panic!("no final text: {finals:?}"));
+    let ahead_line = text
+        .lines()
+        .find(|l| l.starts_with("- A: one,"))
+        .unwrap_or_else(|| panic!("no work-ahead line in: {text}"));
+    let piece_line = text
+        .lines()
+        .find(|l| l.contains("B: one"))
+        .unwrap_or_else(|| panic!("no piece line in: {text}"));
+    let ahead_at = text.lines().position(|l| l == ahead_line).unwrap();
+    let piece_at = text.lines().position(|l| l == piece_line).unwrap();
+    assert!(
+        ahead_at > piece_at,
+        "the work-ahead line is not after the piece line: {text}"
+    );
+    assert!(
+        ["ready", "cut", "nothing", "failed"]
+            .iter()
+            .any(|w| ahead_line.contains(&format!(", {w}"))),
+        "the line does not say how it ended: {ahead_line}"
+    );
+}
+
+/// "an approval request of that child is answered rejected at once and no
+/// approval frame is emitted": the ahead child asks; dsh-pair answers it
+/// `{"outcome":"rejected"}` without asking the window, so the ask goes on no
+/// frame, and the child completes after its answer — the run ends ok with
+/// the line of the work ahead. The write is slow, so the ask of the child
+/// reaches dsh-pair before the cut.
+#[test]
+fn the_approval_of_the_work_ahead_child_is_rejected_at_once_and_goes_on_no_frame() {
+    let t = Temp::new("ahead-approval");
+    std::fs::write(t.repo().join(".dsh-pair.json"), r#"{"ahead": true}"#).unwrap();
+    let record = t.home().join("sent.jsonl");
+    let out = t
+        .go()
+        .env("FAKE_SERVE_PLAN", AHEAD_PLAN)
+        .env("FAKE_SERVE_AHEAD", "approval")
+        .env("FAKE_SERVE_WRITE_SLOW", "1")
+        .env("FAKE_SERVE_RECORD", &record)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "go did not end ok: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // No approval/request on the wire at all: the window never sees it.
+    let frames = of_kind(&lines, "frame");
+    assert!(
+        !frames
+            .iter()
+            .any(|f| f["frame"]["method"] == json!("approval/request")),
+        "an approval frame went on the wire: {frames:?}"
+    );
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    let text = finals[0]["text"].as_str().unwrap_or_else(|| panic!("no final text: {finals:?}"));
+    // The child completed after its rejected answer: the line says ready.
+    assert!(
+        text.lines().any(|l| l.starts_with("- A: one,") && l.contains(", ready")),
+        "the work-ahead line does not say ready: {text}"
+    );
+}
+
+/// "a cut ends the child and the run ends ok; the final text has the
+/// line": the ahead child sleeps past the cut; the cut ends it, the run
+/// ends ok, and the final text has the line of the work ahead, saying cut.
+#[test]
+fn the_cut_ends_the_work_ahead_child_and_the_run_ends_ok_with_the_line() {
+    let t = Temp::new("ahead-cut");
+    std::fs::write(t.repo().join(".dsh-pair.json"), r#"{"ahead": true}"#).unwrap();
+    let record = t.home().join("sent.jsonl");
+    let out = t
+        .go()
+        .env("FAKE_SERVE_PLAN", AHEAD_PLAN)
+        .env("FAKE_SERVE_AHEAD", "slow")
+        .env("FAKE_SERVE_RECORD", &record)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "go did not end ok: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    let text = finals[0]["text"].as_str().unwrap_or_else(|| panic!("no final text: {finals:?}"));
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("- A: one,") && l.contains(", cut")),
+        "the work-ahead line does not say cut: {text}"
+    );
+    // The child got the prompt before the cut took it.
+    assert_eq!(
+        ahead_prompts(&sent_prompts(&record)).len(),
+        1,
+        "the work-ahead child never got its prompt"
+    );
+}
+
+/// "with the switch off nothing of this happens and the final text is as
+/// before": no .dsh-pair.json at all — no work-ahead prompt, no frame of a
+/// free agent, and no work-ahead line in the final text.
+#[test]
+fn with_the_switch_off_nothing_works_ahead_and_the_final_text_is_as_before() {
+    let t = Temp::new("ahead-off");
+    let record = t.home().join("sent.jsonl");
+    let out = t
+        .go()
+        .env("FAKE_SERVE_PLAN", AHEAD_PLAN)
+        .env("FAKE_SERVE_RECORD", &record)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "go did not end ok: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // No work-ahead prompt was sent.
+    assert!(
+        ahead_prompts(&sent_prompts(&record)).is_empty(),
+        "the work ahead ran with the switch off"
+    );
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    let text = finals[0]["text"].as_str().unwrap_or_else(|| panic!("no final text: {finals:?}"));
+    // No work-ahead line, and the text carries no verdict of one.
+    assert!(
+        !text.lines().any(|l| l.starts_with("- A: one,")),
+        "a work-ahead line is in: {text}"
+    );
+    for word in ["ready", "cut", "nothing", "failed"] {
+        assert!(
+            !text.lines().any(|l| l.contains(&format!(", {word}"))),
+            "a work-ahead verdict {word} is in: {text}"
+        );
+    }
+    // The piece still ran and joined.
+    assert!(
+        text.contains("tasks done: one"),
+        "the piece is not in: {text}"
+    );
+}

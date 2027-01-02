@@ -43,6 +43,10 @@ const PROMPT: &str = include_str!("cut_prompt.txt");
 /// whose request says to do it.
 const COVER_PROMPT: &str = include_str!("cover_prompt.txt");
 
+/// The work-ahead prompt: what the free agent does while the other agent
+/// writes a piece. [`ahead_prompt`] fills its {CARD} and {WAITING}.
+const AHEAD_PROMPT: &str = include_str!("ahead_prompt.txt");
+
 /// The go-only addition to the planner prompt: the question case. `plan`
 /// keeps its prompt as it is; only `go` carries this.
 const GO_EXTRA: &str = "\
@@ -209,7 +213,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
             changes.join(", ")
         ));
     }
-    let (file_checks, file_limit) = defaults::read_checks(repo)?;
+    let (file_checks, file_limit, ahead) = defaults::read_checks(repo)?;
     let file_after = defaults::read_after(repo)?;
     let limit_min = file_limit.unwrap_or(defaults::DEFAULT_LIMIT_MIN);
     // The head main has at the start of the run: the "after" commands choose
@@ -276,6 +280,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         &url_b,
         &file_checks,
         limit_min,
+        ahead,
         &approvals,
         &lefts,
     ) {
@@ -777,6 +782,7 @@ fn run_phase(
     url_b: &str,
     file_checks: &[defaults::FileCheck],
     limit_min: u64,
+    ahead: bool,
     approvals: &Arc<Approvals>,
     lefts: &Arc<Mutex<BTreeMap<usize, String>>>,
 ) -> Result<Summary, String> {
@@ -830,6 +836,7 @@ fn run_phase(
         pieces: Mutex::new(HashMap::new()),
         states: Arc::clone(&states),
         lefts: Arc::clone(lefts),
+        ahead,
     };
     let on_event = |event: &Event| {
         emit(&OutLine::Step {
@@ -848,6 +855,25 @@ fn run_phase(
         }
     };
     crate::pair::run(&hands, board, &worker, &checks, limit, &on_event)
+}
+
+/// The work-ahead prompt of piece `id`: [`AHEAD_PROMPT`] with its {CARD} —
+/// the plan brief of the piece the other agent writes — and its {WAITING}:
+/// the plan brief of every task that needs that piece directly, joined with
+/// one empty line, or the word "none" when no task waits for it.
+fn ahead_prompt(plan: &Plan, id: usize) -> String {
+    let waiting: Vec<String> = (0..plan.tasks.len())
+        .filter(|&t| plan.tasks[t].needs.contains(&id))
+        .map(|t| plan.brief(t))
+        .collect();
+    let waiting = if waiting.is_empty() {
+        "none".to_string()
+    } else {
+        waiting.join("\n\n")
+    };
+    AHEAD_PROMPT
+        .replace("{CARD}", &plan.brief(id))
+        .replace("{WAITING}", &waiting)
 }
 
 pub fn build_final_text(
@@ -991,6 +1017,36 @@ pub fn build_final_text(
         parts.push(work);
     }
     parts.extend(piece_lines.into_iter().map(|(_, line)| line));
+    // One line per record of the work ahead, after the lines of the
+    // pieces: the agent, the title of the piece, the time, how it ended —
+    // ready, cut, nothing, failed with its reason — and the subjects of
+    // the commits Kept saved. No line when the list is empty.
+    let ahead_lines: Vec<String> = summary
+        .ahead
+        .iter()
+        .map(|rec| {
+            let end = match &rec.end {
+                crate::pair::AheadEnd::Ready(_) => "ready".to_string(),
+                crate::pair::AheadEnd::Cut(_) => "cut".to_string(),
+                crate::pair::AheadEnd::Nothing => "nothing".to_string(),
+                crate::pair::AheadEnd::Failed(why) => format!("failed: {why}"),
+            };
+            let mut line = format!(
+                "- {}: {}, {}, {}",
+                word(rec.agent),
+                plan.tasks[rec.id].title,
+                piece_time_text(rec.seconds),
+                end
+            );
+            if let Some(kept) = &rec.kept
+                && !kept.subjects.is_empty()
+            {
+                line.push_str(&format!(", commits: {}", kept.subjects.join(", ")));
+            }
+            line
+        })
+        .collect();
+    parts.extend(ahead_lines);
     parts.push(why);
     let mut text = parts.join("\n");
     // When the second coverage check still finds missing parts, the final
@@ -1302,6 +1358,9 @@ struct ServeWorker {
     /// What the pieces left undone, by task id: the text of the LEFT lines
     /// of the Ok answers of the writes and fixes.
     lefts: Arc<Mutex<BTreeMap<usize, String>>>,
+    /// The "ahead" switch of `.dsh-pair.json`: when on, a free agent works
+    /// ahead on the piece the other agent is writing ([`Worker::works_ahead`]).
+    ahead: bool,
 }
 
 impl ServeWorker {
@@ -1541,6 +1600,73 @@ impl Worker for ServeWorker {
             Err(why) => Err(why),
         }
     }
+
+    fn works_ahead(&self) -> bool {
+        self.ahead
+    }
+
+    /// One serve step in the agent's copy, in a new session, with the same
+    /// limit, the same protected folder and the same prompt rewrite as a
+    /// piece, no nudge, and the stop flag: the step is cut as soon as `stop`
+    /// is set. The states table, the LEFT lines and the sessions of the
+    /// pieces are left alone. The approval requests of the child are
+    /// answered "rejected" at once — never asked on the wire, whose answer
+    /// would wait in the queue for the next real request — and the ask goes
+    /// out on no frame; every other frame goes out like the frames of a
+    /// piece, with the id of the piece the other agent writes.
+    fn ahead(
+        &self,
+        agent: Agent,
+        copy: &Path,
+        task: &crate::Task,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<Option<String>, String> {
+        let prompt = prompt_in_copy(
+            &ahead_prompt(&self.plan, task.id),
+            &self.repo,
+            copy,
+            &self.user_home,
+        );
+        let id = new_session_id()?;
+        let step = ServeStep {
+            bin: self.bin.clone(),
+            cwd: copy.to_path_buf(),
+            url: self.urls[agent.index()].clone(),
+            sessions_dir: self.sessions.clone(),
+            limit: self.limit,
+            // The serve child must never write in the original repo.
+            protected: Some(self.repo.clone()),
+            // The work ahead carries no nudge.
+            nudge: None,
+            // The cut: the step ends its child as soon as the wait ends.
+            stop: Some(Arc::clone(stop)),
+        };
+        let word = word(agent);
+        let result = serve_step_in(
+            &step,
+            &SessionUse::New(id),
+            &prompt,
+            &|_, _, frame| {
+                // The approval request never goes to the window: it is
+                // answered rejected at once, below.
+                if frame.get("method").and_then(Value::as_str) == Some("approval/request") {
+                    return;
+                }
+                emit(&OutLine::Frame {
+                    agent: word,
+                    task: Some(task.id),
+                    frame: frame.clone(),
+                });
+            },
+            &|_| json!({"outcome": "rejected"}),
+        );
+        match result {
+            Ok(answer) => Ok(Some(answer)),
+            // The cut while the stop flag is up: nothing, not an Err.
+            Err(why) if why.starts_with("cut: ") && stop.load(Ordering::SeqCst) => Ok(None),
+            Err(why) => Err(why),
+        }
+    }
 }
 
 // The planner helpers of `plan`, reused as they are.
@@ -1740,6 +1866,49 @@ fn connect(target: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The work-ahead prompt: the {CARD} is the plan brief of the piece
+    /// being written; the {WAITING} lists the plan brief of every task that
+    /// needs that piece directly, and says "none" when no task waits for it.
+    #[test]
+    fn the_ahead_prompt_carries_the_card_and_the_waiting_briefs() {
+        let plan = Plan::parse(
+            r#"{"goal":"ship","tasks":[
+                {"title":"one","request":"r one","files":["a.txt"],"minutes":1,"review":false,"gives":"gives one"},
+                {"title":"two","request":"r two","files":["b.txt"],"minutes":1,"review":false,"needs":[0]},
+                {"title":"three","request":"r three","files":["c.txt"],"minutes":1,"review":false}
+            ]}"#,
+        )
+        .unwrap();
+        let prompt = ahead_prompt(&plan, 0);
+        assert!(
+            prompt.contains(
+                "THE CARD OF THE OTHER AGENT (its orders, not yours)\nGOAL OF THE WHOLE PLAN\nship"
+            ),
+            "the card is not the brief: {prompt}"
+        );
+        assert!(prompt.contains("YOUR TASK: one\nr one"), "the card: {prompt}");
+        let waiting = prompt
+            .split_once("PIECES THAT WAIT FOR THAT ONE\n")
+            .and_then(|(_, rest)| rest.split_once("\n\nHOW TO CHOOSE"))
+            .map(|(waiting, _)| waiting)
+            .unwrap_or_else(|| panic!("no WAITING section: {prompt}"));
+        // Task two needs piece 0: its brief is listed; task three does not.
+        assert!(
+            waiting.contains("YOUR TASK: two\nr two"),
+            "the waiting task is not listed: {waiting}"
+        );
+        assert!(
+            !waiting.contains("YOUR TASK: three"),
+            "a task that does not wait is listed: {waiting}"
+        );
+        // No task waits for piece 2: the word "none".
+        let prompt = ahead_prompt(&plan, 2);
+        assert!(
+            prompt.contains("PIECES THAT WAIT FOR THAT ONE\nnone\n"),
+            "no waiting piece says none: {prompt}"
+        );
+    }
 
     /// The LEFT lines of an answer: kept when they say something, joined
     /// with "; "; none for empty text or when the first word is

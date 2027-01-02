@@ -254,10 +254,10 @@ fn parse(args: &[String]) -> Result<(String, String, String, String, String, Vec
     let url_b = crate::args::last_of(&parsed, "--url-b")
         .unwrap_or_else(|| crate::defaults::DEFAULT_URL_B.to_string());
     let given = crate::args::values_of(&parsed, "--check");
-    let (file_checks, file_limit) = if given.is_empty() {
+    let (file_checks, file_limit, _ahead) = if given.is_empty() {
         crate::defaults::read_checks(Path::new(&repo))?
     } else {
-        (Vec::new(), None)
+        (Vec::new(), None, false)
     };
     let checks = if given.is_empty() {
         file_checks

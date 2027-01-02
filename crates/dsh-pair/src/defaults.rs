@@ -214,13 +214,15 @@ fn read_list(
 /// The checks of `.dsh-pair.json` in the repo root `repo`: the checks — read
 /// with [`read_list`], the same code as the "after" list — and the limit_min
 /// that replaces the default 60 only when --limit-min is not given, None when
-/// the file has none. A missing file means no checks and no limit. A file
-/// that exists but cannot be read or parsed is an Err naming the file path.
-pub fn read_checks(repo: &Path) -> Result<(Vec<FileCheck>, Option<u64>), String> {
+/// the file has none; and the "ahead" switch: absent or false is off, true is
+/// on, anything else is an Err. A missing file means no checks, no limit and
+/// the switch off. A file that exists but cannot be read or parsed is an Err
+/// naming the file path.
+pub fn read_checks(repo: &Path) -> Result<(Vec<FileCheck>, Option<u64>, bool), String> {
     let path = repo.join(".dsh-pair.json");
     let value = match read_config(repo)? {
         Some(value) => value,
-        None => return Ok((Vec::new(), None)),
+        None => return Ok((Vec::new(), None, false)),
     };
     let checks = read_list(&value, "checks", &path)?;
     let limit_min = match value.get("limit_min") {
@@ -230,7 +232,15 @@ pub fn read_checks(repo: &Path) -> Result<(Vec<FileCheck>, Option<u64>), String>
             None => return Err(format!("{}: limit_min is not a number", path.display())),
         },
     };
-    Ok((checks, limit_min))
+    let ahead = match value.get("ahead") {
+        None => false,
+        Some(value) => match value.as_bool() {
+            Some(true) => true,
+            Some(false) => false,
+            None => return Err(format!("{}: ahead is not true or false", path.display())),
+        },
+    };
+    Ok((checks, limit_min, ahead))
 }
 
 /// The "after" list of `.dsh-pair.json` in the repo root `repo`, read with

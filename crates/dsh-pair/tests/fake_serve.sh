@@ -31,8 +31,14 @@
 #             and FAKE_SERVE_COVER_SECOND (default {"missing":[]}) on the
 #             later ones (the counter file $FAKE_SERVE_STATE/.fake-covers);
 #             a prompt containing SCHEMA and GOAL is the planner; a prompt
-#             starting `Another agent has just made` is a review; any other
-#             prompt is a write or fix.
+#             starting `Another agent has just made` is a review; a prompt
+#             starting `Another agent is writing a piece of work right now`
+#             is the work ahead, and FAKE_SERVE_AHEAD steers it: `default`
+#             does what a write or fix does in the copy, `approval` sends
+#             the approval/request of id 99 and reads the answer like the
+#             approval mode, and `slow` sleeps 30 seconds before answering;
+#             any other prompt is a write or fix, which FAKE_SERVE_WRITE_SLOW
+#             makes sleep 5 seconds first.
 #             The planner answers FAKE_SERVE_PLAN or the default two-task
 #             plan (goal `ship`, tasks `one` on a.txt and `two` on b.txt,
 #             10 minutes each, review true, no needs) on the first reply,
@@ -55,6 +61,10 @@
 # FAKE_SERVE_RECORD (default empty): when set, every line the client sends
 #             is appended to that file, one per line, before the fake acts
 #             on it.
+# FAKE_SERVE_AHEAD (default `default`): what the work-ahead prompt of the
+#             auto mode does — see the auto entry above.
+# FAKE_SERVE_WRITE_SLOW (default empty): when set, the write or fix branch
+#             of the auto mode sleeps 5 seconds before its work.
 #
 # Every turn answers the receipt of `session/prompt` first (the real server
 # sends it before the turn runs, so it does not end the step), then emits,
@@ -227,7 +237,43 @@ while IFS= read -r line; do
                     case "$prompt" in
                         "Another agent has just made"*) review=yes ;;
                     esac
-                    if [ "$cover" = "yes" ]; then
+                    ahead=no
+                    case "$prompt" in
+                        "Another agent is writing a piece of work right now"*) ahead=yes ;;
+                    esac
+                    if [ "$ahead" = "yes" ]; then
+                        # The work ahead: FAKE_SERVE_AHEAD steers it.
+                        case "${FAKE_SERVE_AHEAD:-default}" in
+                            approval)
+                                emit '{"jsonrpc":"2.0","id":99,"method":"approval/request","params":{"sessionId":"fake","toolName":"bash","callId":"fake-call","reason":"fake","arguments":{}}}'
+                                answer=""
+                                IFS= read -r answer || answer=""
+                                case "$answer" in
+                                    *'"id":99'*'"result"'*) ;;
+                                    *)
+                                        echo "fake serve: no approval answer" >&2
+                                        exit 1
+                                        ;;
+                                esac
+                                turn_frames "done after approval" "$end_completed"
+                                ;;
+                            slow)
+                                sleep 30
+                                turn_frames "done" "$end_completed"
+                                ;;
+                            *)
+                                # default: what a write or fix does in the
+                                # copy — the first file of YOUR FILES, fake
+                                # appended, and the commit.
+                                file=$(printf '%s' "$prompt" | sed -e 's/^.*YOUR FILES\\n//' -e 's/\\.*$//')
+                                file="${file#- }"
+                                printf '%s\n' "fake" >>"$cwd/$file"
+                                git -C "$cwd" add -A
+                                git -C "$cwd" commit -qm fake
+                                turn_frames "done" "$end_completed"
+                                ;;
+                        esac
+                    elif [ "$cover" = "yes" ]; then
                         # The coverage check of go: the counter file tells
                         # the answers apart, as the plans do; the first
                         # answers FAKE_SERVE_COVER (default: nothing
@@ -290,6 +336,9 @@ while IFS= read -r line; do
                     else
                         # A write or fix: the first file of the YOUR FILES
                         # part, the word fake appended to it, and the commit.
+                        if [ -n "${FAKE_SERVE_WRITE_SLOW:-}" ]; then
+                            sleep 5
+                        fi
                         file=$(printf '%s' "$prompt" | sed -e 's/^.*YOUR FILES\\n//' -e 's/\\.*$//')
                         file="${file#- }"
                         printf '%s\n' "fake" >>"$cwd/$file"

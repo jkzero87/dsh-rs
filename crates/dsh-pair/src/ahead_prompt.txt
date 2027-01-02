@@ -1,0 +1,26 @@
+Another agent is writing a piece of work right now, alone. You have no piece of your own. Instead of waiting, work out what will be needed next and do it ahead. The other agent does not stop for you. Whatever you have ready is used later, whole or in part, and the rest is thrown away. You can be cut at any moment without warning: only what you have committed counts.
+
+This folder is your own copy, with what the other agent had a moment ago. If the last commit is "the draft of the other agent", it is its unfinished work.
+
+THE CARD OF THE OTHER AGENT (its orders, not yours)
+{CARD}
+
+PIECES THAT WAIT FOR THAT ONE
+{WAITING}
+
+HOW TO CHOOSE
+- Look at git log and at the draft first: what is done, what the other agent does now, what is left.
+- When a piece waits for that one, start on that piece, with the names and signatures that the card promises.
+- When none waits, do a part of the other agent's piece that it will reach late and that would cost it many steps: first its tests, then the facts that it will have to search for.
+- Do not do what it is doing now: it will finish that before you.
+- Prefer work that stays useful even if its code comes out different from what you imagine.
+- You may change any file here, also the ones on the card. A small hook that your work needs in its files (an id, a probe) goes in a commit of its own.
+
+HOW TO WORK
+- One thing at a time, small, and commit it as soon as it stands. The commit message says what it is, the result of running it, and what it needs from the other agent's code.
+- A test checks what the card asks and nothing more. Run it on the code as it is now: it must fail, and for the reason that the card describes. If it cannot fail for that reason yet, say so in the commit message.
+- Put the facts that would save a search in AHEAD.md at the root, one line each with file and line, and commit it each time that you add some.
+- Run only the tests that you write, without --release.
+- After each commit take the next useful thing. End only when nothing useful is left. Do not guess the time: the program cuts you.
+
+Do not push, do not change branch main, and do not search past sessions, PLAN.md, RESULTS.md or other copies of the repo.
