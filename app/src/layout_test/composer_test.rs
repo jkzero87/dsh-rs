@@ -3297,7 +3297,7 @@ async fn the_build_notice_line_aligns_with_the_composer_controls(
             .cloned()
             .expect("composer bounds");
         let mut sizes = None;
-        cx.update_window(handle, |_, window, cx| {
+        cx.update_window(handle, |_, window, _cx| {
             let text = window.find("notice-text-build-notice").bounds();
             let x = window.find("notice-x-build-notice").bounds();
             let button = window.find("close-rustia").bounds();

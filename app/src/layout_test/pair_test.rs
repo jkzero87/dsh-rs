@@ -1382,7 +1382,7 @@ async fn the_wide_dock_task_line_shows_the_join_while_one_runs(
     for width in [1000., 1700.] {
         let capture = probe();
         let cap = capture.clone();
-        let (view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
+        let (_view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
             cx.new(|cx| {
                 let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
                 view.reading_width_pref = None;
@@ -1583,7 +1583,7 @@ async fn the_wide_dock_join_line_longest_texts_stay_inside(
     for width in [1000., 1700.] {
         let capture = probe();
         let cap = capture.clone();
-        let (view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
+        let (_view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
             cx.new(|cx| {
                 let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
                 view.reading_width_pref = None;
@@ -1712,7 +1712,7 @@ async fn the_wide_dock_task_line_shows_the_build_while_one_runs(
     for width in [1000., 1700.] {
         let capture = probe();
         let cap = capture.clone();
-        let (view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
+        let (_view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
             cx.new(|cx| {
                 let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
                 view.reading_width_pref = None;
@@ -1918,7 +1918,7 @@ async fn the_wide_dock_task_line_joining_wins_over_a_running_build(
     let width = 1000.;
     let capture = probe();
     let cap = capture.clone();
-    let (view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
+    let (_view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
         cx.new(|cx| {
             let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
             view.reading_width_pref = None;
@@ -1961,7 +1961,7 @@ async fn the_wide_dock_build_line_longest_texts_stay_inside(
     for width in [1000., 1700.] {
         let capture = probe();
         let cap = capture.clone();
-        let (view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
+        let (_view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
             cx.new(|cx| {
                 let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
                 view.reading_width_pref = None;

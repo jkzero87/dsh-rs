@@ -100,7 +100,7 @@ async fn the_reported_title_stays_inside_the_sidebar_card(cx: &mut TestAppContex
     const H: f32 = 600.;
     let capture = probe();
     let cap = capture.clone();
-    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
         cx.new(|cx| {
             let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
             view.rows.push(SessionRow {
