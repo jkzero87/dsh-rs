@@ -289,7 +289,6 @@ pub(crate) fn clamp_title(title: &str, line_width: f32, measure: impl Fn(char) -
         if seg.width > line_width {
             if used > 0. {
                 lines += 1;
-                used = 0.;
                 if line1_end.is_none() {
                     line1_end = Some((si, 0));
                 }
