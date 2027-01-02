@@ -3,15 +3,12 @@
 //! of [`ServeStep`], the task goes to it as the prompt, and its frames are
 //! relayed to `on_frame` and its approval requests to `on_approval` until
 //! the turn ends. The text the step ends with is the Ok; an Err names the
-//! fault (a spawn failure, a non-zero exit, the limit, the cut, a broken
-//! wire).
+//! fault (a spawn failure, a non-zero exit, the limit, a broken wire).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,10 +49,6 @@ pub struct ServeStep {
     /// `after`, or the context "total" has grown by `tokens`, one steer
     /// goes to the child — never before the prompt was sent.
     pub nudge: Option<Nudge>,
-    /// The cut (None changes nothing): when the flag becomes true, the
-    /// step ends its child at once, in the same way as the limit does, and
-    /// returns an Err that starts with `cut: `.
-    pub stop: Option<Arc<AtomicBool>>,
 }
 
 /// The finish nudge of a step: once the step has run for `after`, or the
@@ -204,7 +197,6 @@ pub fn serve_step_in(
     // 5 ms, as [`crate::step::agent_step`] polls them.
     let start = Instant::now();
     let mut past_limit = false;
-    let mut past_stop = false;
     let mut exited: Option<ExitStatus> = None;
     let mut fault: Option<String> = None;
     let mut done = false;
@@ -222,13 +214,6 @@ pub fn serve_step_in(
             && start.elapsed() >= limit
         {
             past_limit = true;
-            break;
-        }
-        // The cut: the step ends at once, in the same way as the limit.
-        if let Some(stop) = &step.stop
-            && stop.load(Ordering::SeqCst)
-        {
-            past_stop = true;
             break;
         }
         // The nudge of the step, once per step and never before the prompt
@@ -488,9 +473,6 @@ pub fn serve_step_in(
     }
     if past_limit {
         return Err("the step passed its limit".to_string());
-    }
-    if past_stop {
-        return Err("cut: the step was cut".to_string());
     }
     if let Some(why) = turn_end {
         return Err(why);

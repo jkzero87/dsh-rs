@@ -438,7 +438,6 @@ fn plan_phase(
             // The planner works in the original repo: no protected folder.
             protected: None,
             nudge: None,
-            stop: None,
         };
         let answer = serve_step(
             &step,
@@ -731,7 +730,6 @@ fn coverage_check(
         // The check reads the repo only: no protected folder, as the planner.
         protected: None,
         nudge: None,
-        stop: None,
     };
     let answer = serve_step(
         &step,
@@ -1423,8 +1421,6 @@ impl ServeWorker {
                 tokens: NUDGE_TOKENS,
                 text: NUDGE_TEXT.to_string(),
             }),
-            // The pair never cuts a piece step.
-            stop: None,
         };
         let word = word(agent);
         serve_step_in(
