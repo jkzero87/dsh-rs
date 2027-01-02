@@ -2509,7 +2509,7 @@ impl Worker for AheadDone {
         true
     }
 
-    fn ahead(&self, agent: Agent, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
+    fn ahead(&self, agent: Agent, _copy: &Path, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
         self.calls.lock().unwrap().push((agent, task.id));
         self.ahead_done.open();
         Ok(Some("ahead text".into()))
@@ -2594,7 +2594,7 @@ impl Worker for AheadCut {
         true
     }
 
-    fn ahead(&self, agent: Agent, task: &Task, stop: &AtomicBool) -> Result<Option<String>, String> {
+    fn ahead(&self, agent: Agent, _copy: &Path, task: &Task, stop: &AtomicBool) -> Result<Option<String>, String> {
         self.calls.lock().unwrap().push((agent, task.id));
         if task.id == 0 {
             // Block until piece 0's write ends.
@@ -2693,7 +2693,7 @@ impl Worker for AheadNever {
         false
     }
 
-    fn ahead(&self, agent: Agent, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
+    fn ahead(&self, agent: Agent, _copy: &Path, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
         self.calls.lock().unwrap().push((agent, task.id));
         Ok(Some("never".into()))
     }
@@ -2758,9 +2758,8 @@ impl Worker for AheadErr {
         true
     }
 
-    fn ahead(&self, agent: Agent, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
+    fn ahead(&self, _agent: Agent, _copy: &Path, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
         self.calls.lock().unwrap().push(task.id);
-        let _ = agent;
         Err("ahead failed on purpose".into())
     }
 
@@ -2831,9 +2830,8 @@ impl Worker for AheadEarly {
         true
     }
 
-    fn ahead(&self, agent: Agent, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
+    fn ahead(&self, _agent: Agent, _copy: &Path, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
         self.calls.lock().unwrap().push(task.id);
-        let _ = agent;
         let mut first = self.first.lock().unwrap();
         if *first {
             // The first call already happened: a second call for the same
@@ -2892,4 +2890,134 @@ fn an_ahead_that_returns_early_is_not_called_again_for_the_same_piece() {
     let calls = worker.calls.lock().unwrap();
     assert_eq!(calls.len(), 1, "ahead was called again: {calls:?}");
     assert_eq!(calls[0], 0, "the ahead piece id");
+}
+
+/// The worker of the real-place test: the free agent works ahead on piece 0
+/// and blocks until piece 0's write ends; the cut is then set and the agent
+/// leaves an uncommitted file in its copy, so keep saves it under
+/// refs/ahead/0. Piece 1 needs piece 0, so it starts when piece 0 is ready.
+struct AheadReal {
+    write0_end: Arc<EventGate>,
+    calls: Mutex<Vec<(Agent, usize)>>,
+}
+
+impl Worker for AheadReal {
+    fn works_ahead(&self) -> bool {
+        true
+    }
+
+    fn ahead(&self, agent: Agent, copy: &Path, task: &Task, stop: &AtomicBool) -> Result<Option<String>, String> {
+        self.calls.lock().unwrap().push((agent, task.id));
+        if task.id == 0 {
+            // Block until piece 0's write ends, then the cut is set.
+            if !self.write0_end.wait(Duration::from_secs(60)) {
+                return Err("the write of piece 0 did not end in time".into());
+            }
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !stop.load(Ordering::SeqCst) {
+                if Instant::now() >= deadline {
+                    return Err("the cut was not set in time".into());
+                }
+                std::thread::yield_now();
+            }
+            // The work ahead: a file left uncommitted in the copy; keep
+            // saves it under refs/ahead/0.
+            std::fs::write(copy.join("ahead.txt"), "done ahead\n")
+                .map_err(|e| format!("cannot write ahead.txt: {e}"))?;
+            return Ok(Some("ahead text".into()));
+        }
+        Ok(None)
+    }
+
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn the_work_ahead_works_in_the_copy_and_what_was_done_lives_in_refs_ahead() {
+    let t = Temp::new("ahead-real");
+    let (main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["two.txt".into()], vec![0], false).unwrap();
+    let write0_end = Arc::new(EventGate::new(What::Write, 0, 1, false));
+    let worker = AheadReal {
+        write0_end: Arc::clone(&write0_end),
+        calls: Mutex::new(Vec::new()),
+    };
+    let write0_sink = write0_end.sink();
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        &[],
+        Duration::from_secs(60),
+        move |e: &Event| write0_sink(e),
+    )
+    .unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    // The work ahead on piece 0 was cut when piece 0 became ready.
+    let calls = worker.calls.lock().unwrap().clone();
+    let on0 = calls.iter().filter(|(_, id)| *id == 0).count();
+    assert_eq!(on0, 1, "ahead calls on piece 0: {calls:?}");
+    let writer = summary.board.writer(0).expect("task 0 has a writer");
+    let free = writer.other();
+    assert!(
+        calls.iter().any(|(a, id)| *a == free && *id == 0),
+        "the free agent worked ahead: {calls:?}"
+    );
+    let rec = summary
+        .ahead
+        .iter()
+        .find(|r| r.id == 0)
+        .expect("a record for piece 0");
+    match &rec.end {
+        AheadEnd::Cut(Some(text)) => assert_eq!(text, "ahead text"),
+        other => panic!("the ahead on piece 0 ended {other:?}"),
+    }
+    // What was done ahead lives in refs/ahead/0 of the free agent's copy.
+    let copy = hands.copy(free);
+    let kept = rec.kept.as_ref().expect("the work ahead was kept");
+    assert!(
+        kept.files.iter().any(|f| f == "ahead.txt"),
+        "kept files: {:?}",
+        kept.files
+    );
+    let tip = git(&copy, &["rev-parse", "refs/ahead/0"]).trim().to_string();
+    assert_eq!(tip, kept.tip, "the ref holds the kept tip");
+    assert!(
+        git(&copy, &["show", "refs/ahead/0:ahead.txt"]).contains("done ahead"),
+        "ahead.txt is in the ref"
+    );
+    // The copy is back on main, and the agent wrote the second piece there.
+    assert_eq!(git(&copy, &["branch", "--show-current"]).trim(), "main");
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    assert_eq!(summary.board.state(1), State::Joined, "task 1");
+    // The joined repo holds only the two pieces, never the work ahead.
+    assert!(read(&main_repo.join("one.txt")).contains("written"));
+    assert!(read(&main_repo.join("two.txt")).contains("written"));
+    assert!(
+        !main_repo.join("ahead.txt").exists(),
+        "the work ahead reached main"
+    );
 }

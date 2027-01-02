@@ -49,7 +49,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::hands::{Check, Hands, Joined, Part};
+use crate::hands::{Check, Hands, Joined, Kept, Part};
 use crate::{Agent, Board, Join, Order, State, Task};
 
 /// What the model behind a pair does. The three calls block: the loop runs
@@ -79,12 +79,12 @@ pub trait Worker: Sync {
         false
     }
 
-    /// Works ahead on `task`, the piece the other agent is writing, while
-    /// this agent waits. `stop` is set as soon as the wait ends: this agent
-    /// gets an order, the run ends or stops, or the other agent is no longer
-    /// writing that piece. Return soon after `stop` is set. Some(text) is
-    /// what was done ahead; None is nothing.
-    fn ahead(&self, _agent: Agent, _task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
+    /// Works ahead on `task`, the piece the other agent is writing, in the
+    /// agent's own copy, while this agent waits. `stop` is set as soon as
+    /// the wait ends: this agent gets an order, the run ends or stops, or
+    /// the other agent is no longer writing that piece. Return soon after
+    /// `stop` is set. Some(text) is what was done ahead; None is nothing.
+    fn ahead(&self, _agent: Agent, _copy: &Path, _task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
         Ok(None)
     }
 }
@@ -144,7 +144,8 @@ pub enum AheadEnd {
 }
 
 /// One call of [`Worker::ahead`]: the agent, the id of the piece it worked
-/// ahead on, the seconds it took, and how it ended.
+/// ahead on, the seconds it took, how it ended, and what the hands saved
+/// of the work.
 #[derive(Debug, Clone)]
 pub struct AheadRecord {
     /// The agent that worked ahead.
@@ -155,6 +156,9 @@ pub struct AheadRecord {
     pub seconds: f64,
     /// How the call ended.
     pub end: AheadEnd,
+    /// What [`Hands::keep`] saved under `refs/ahead/<id>`; None when the
+    /// work ahead changed nothing, or peek or keep failed.
+    pub kept: Option<Kept>,
 }
 
 /// What the run ends with: the board, how many joins, reviews and fixes
@@ -607,7 +611,10 @@ fn ahead_piece(st: &Shared, agent: Agent, worker: &dyn Worker) -> Option<usize> 
         return None;
     }
     let other = agent.other();
-    if !st.writing[other.index()] {
+    // Start only when the other agent is writing and no longer busy: busy
+    // is lifted when the update of its line has ended, and before that its
+    // copy can be in the middle of a rebase.
+    if !st.writing[other.index()] || st.busy[other.index()] {
         return None;
     }
     (0..st.board.len()).find(|&t| {
@@ -928,14 +935,20 @@ fn agent_thread<E>(
                 cv.notify_all();
             }
             Step::Ahead { id, task } => {
-                // Work ahead with the lock released. A scoped watcher sets
-                // stop as soon as the wait ends — this agent gets an order,
-                // the run ends or stops, or the other agent stops writing the
-                // piece — by waiting on the condvar, never polling or
-                // sleeping. ahead returns soon after stop is set; then it
-                // sees finished and the scope ends. Working ahead counts in
-                // nothing and never holds a join.
+                // Work ahead with the lock released, in the agent's own
+                // copy: peek puts the other's right-now state in it, ahead
+                // works there, and keep saves what was done under
+                // refs/ahead/<id> and brings the copy back to main
+                // whatever happened. A scoped watcher sets stop as soon as
+                // the wait ends — this agent gets an order, the run ends
+                // or stops, or the other agent stops writing the piece —
+                // by waiting on the condvar, never polling or sleeping.
+                // ahead returns soon after stop is set; then it sees
+                // finished and the scope ends. Working ahead counts in
+                // nothing and never holds a join. An Err of peek or keep
+                // ends the record Failed and never stops the run.
                 let other = agent.other();
+                let copy = hands.copy(agent);
                 let stop = Arc::new(AtomicBool::new(false));
                 let finished = Arc::new(AtomicBool::new(false));
                 thread::scope(|s| {
@@ -954,9 +967,27 @@ fn agent_thread<E>(
                             st = cv.wait(st).unwrap();
                         }
                     });
-                    let started = Instant::now();
-                    let result = worker.ahead(agent, &task, &stop);
-                    let seconds = started.elapsed().as_secs_f64();
+                    let mut kept: Option<Kept> = None;
+                    let seconds;
+                    let result = match hands.peek(agent) {
+                        Err(e) => {
+                            seconds = 0.0;
+                            Err(format!("peek: {e}"))
+                        }
+                        Ok(start) => {
+                            let started = Instant::now();
+                            let ahead = worker.ahead(agent, &copy, &task, &stop);
+                            seconds = started.elapsed().as_secs_f64();
+                            // keep runs whatever ahead returned.
+                            match hands.keep(agent, id, &start) {
+                                Ok(k) => {
+                                    kept = k;
+                                    ahead
+                                }
+                                Err(e) => Err(format!("keep: {e}")),
+                            }
+                        }
+                    };
                     finished.store(true, Ordering::SeqCst);
                     cv.notify_all();
                     let end = match result {
@@ -976,6 +1007,7 @@ fn agent_thread<E>(
                         id,
                         seconds,
                         end,
+                        kept,
                     });
                 });
             }

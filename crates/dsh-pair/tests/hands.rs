@@ -1140,3 +1140,184 @@ fn work_is_err_when_the_copy_is_not_on_branch_main() {
     git(&a, &["checkout", "-q", "main"]);
     assert!(hands.work(Agent::A, &start.commit).is_ok());
 }
+
+// The work ahead: peek puts the other agent's right-now state in the
+// waiting agent's copy; keep saves what the work ahead did and brings the
+// copy back to main.
+
+#[test]
+fn peek_brings_the_commit_changed_deleted_new_and_binary_files_and_no_ignored_one() {
+    let t = Temp::new("peek");
+    let main_repo = repo(&t, "main");
+    // A tracked file B changes and one B deletes, and an ignore rule.
+    write(&main_repo, "edit.txt", "base\n");
+    add(&main_repo, "edit.txt");
+    write(&main_repo, "gone.txt", "gone\n");
+    add(&main_repo, "gone.txt");
+    write_in(&main_repo, ".gitignore", "target/\n");
+    add(&main_repo, ".gitignore");
+    commit(&main_repo, "the files of the test");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    identity(&home.join("a"));
+    identity(&home.join("b"));
+    let a = hands.copy(Agent::A);
+    let b = hands.copy(Agent::B);
+    // B commits a new file, then leaves uncommitted: a changed file, a
+    // deleted one, a new one, a binary one and an ignored one.
+    write(&b, "committed.txt", "committed\n");
+    add(&b, "committed.txt");
+    let c_commit = commit(&b, "the commit of B");
+    write(&b, "edit.txt", "changed\n");
+    std::fs::remove_file(b.join("gone.txt")).unwrap();
+    write(&b, "new.txt", "new\n");
+    let bin: Vec<u8> = vec![0u8, 1, 2, 255, 128];
+    std::fs::write(b.join("bin.dat"), &bin).unwrap();
+    write_in(&b, "target/junk.o", "junk\n");
+    let b_status = git(&b, &["status", "--porcelain", "-uall"]);
+    let b_head = git(&b, &["rev-parse", "HEAD"]).trim().to_string();
+    // A peeks: the other's right-now state comes into A's copy.
+    let start = hands.peek(Agent::A).unwrap();
+    // A's copy is detached on B's HEAD, with the draft commit on top.
+    assert_eq!(
+        git(&a, &["rev-parse", "HEAD~1"]).trim(),
+        c_commit,
+        "the commit of B is there"
+    );
+    assert_eq!(git(&a, &["rev-parse", "HEAD"]).trim(), start, "the start");
+    let subjects = git(&a, &["log", "--format=%s", "HEAD~1..HEAD"]);
+    assert!(
+        subjects.contains("the draft of the other agent"),
+        "draft subjects: {subjects}"
+    );
+    assert_eq!(read(&a.join("edit.txt")), "changed\n");
+    assert!(!a.join("gone.txt").exists(), "the deleted file came");
+    assert_eq!(read(&a.join("new.txt")), "new\n");
+    assert_eq!(std::fs::read(a.join("bin.dat")).unwrap(), bin, "the binary file");
+    assert!(
+        !a.join("target/junk.o").exists(),
+        "the ignored file came"
+    );
+    // The other copy is left alone: same status, HEAD and file contents.
+    assert_eq!(git(&b, &["status", "--porcelain", "-uall"]), b_status);
+    assert_eq!(git(&b, &["rev-parse", "HEAD"]).trim(), b_head);
+    assert_eq!(read(&b.join("edit.txt")), "changed\n");
+    assert!(!b.join("gone.txt").exists());
+    assert_eq!(read(&b.join("new.txt")), "new\n");
+    assert_eq!(std::fs::read(b.join("bin.dat")).unwrap(), bin);
+}
+
+#[test]
+fn peek_with_nothing_uncommitted_makes_no_draft_commit() {
+    let t = Temp::new("peek-clean");
+    let main_repo = repo(&t, "main");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    identity(&home.join("a"));
+    identity(&home.join("b"));
+    let a = hands.copy(Agent::A);
+    let b = hands.copy(Agent::B);
+    // B has committed everything: no draft commit.
+    write(&b, "only.txt", "only\n");
+    add(&b, "only.txt");
+    let c_b = commit(&b, "all committed");
+    let start = hands.peek(Agent::A).unwrap();
+    assert_eq!(start, c_b, "the start is the other's HEAD");
+    assert_eq!(git(&a, &["rev-parse", "HEAD"]).trim(), c_b);
+    assert!(
+        git(&a, &["branch", "--show-current"]).trim().is_empty(),
+        "the copy is detached on the other's HEAD"
+    );
+    let subjects = git(&a, &["log", "--format=%s", "-3"]);
+    assert!(
+        !subjects.contains("the draft of the other agent"),
+        "a draft commit was made: {subjects}"
+    );
+    // Err when the agent's own copy has uncommitted changes, as show does.
+    write(&a, "README.md", "dirty\n");
+    assert!(hands.peek(Agent::A).is_err());
+    hands.hide(Agent::A).unwrap();
+    assert_eq!(git(&a, &["branch", "--show-current"]).trim(), "main");
+}
+
+#[test]
+fn keep_saves_the_commit_and_the_half_done_file_under_refs_ahead_and_returns_the_copy_to_main() {
+    let t = Temp::new("keep");
+    let main_repo = repo(&t, "main");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    identity(&home.join("a"));
+    identity(&home.join("b"));
+    let a = hands.copy(Agent::A);
+    let b = hands.copy(Agent::B);
+    // A has its own line on main, the commit the copy must come back to.
+    write(&a, "a1.txt", "a1\n");
+    add(&a, "a1.txt");
+    let c_a = commit(&a, "agent A");
+    // B has something for A to peek.
+    write(&b, "b1.txt", "b1\n");
+    add(&b, "b1.txt");
+    commit(&b, "agent B");
+    let start = hands.peek(Agent::A).unwrap();
+    // The work ahead: a commit of its own and a half done file.
+    write(&a, "ahead.txt", "ahead\n");
+    add(&a, "ahead.txt");
+    commit(&a, "the work ahead");
+    write(&a, "half.txt", "half\n");
+    let kept = hands.keep(Agent::A, 3, &start).unwrap();
+    let kept = kept.expect("something was kept");
+    assert_eq!(kept.start, start);
+    assert_eq!(kept.commits, 2, "commits: {}", kept.commits);
+    assert!(
+        kept.files.contains(&"ahead.txt".to_string()),
+        "files: {:?}",
+        kept.files
+    );
+    assert!(kept.files.contains(&"half.txt".to_string()));
+    // The ref holds the tip: the commit plus the half done file.
+    assert_eq!(git(&a, &["rev-parse", "refs/ahead/3"]).trim(), kept.tip);
+    let subjects = git(&a, &["log", "--format=%s", &format!("{start}..refs/ahead/3")]);
+    assert!(subjects.contains("the work ahead"), "ref subjects: {subjects}");
+    assert!(subjects.contains("half done"), "ref subjects: {subjects}");
+    assert_eq!(
+        git(&a, &["show", "refs/ahead/3:half.txt"]).trim(),
+        "half",
+        "the half done file is in the ref"
+    );
+    // The copy is on main, clean, at the commit it had before.
+    assert_eq!(git(&a, &["branch", "--show-current"]).trim(), "main");
+    assert_eq!(git(&a, &["rev-parse", "HEAD"]).trim(), c_a);
+    assert!(git(&a, &["status", "--porcelain"]).trim().is_empty());
+}
+
+#[test]
+fn keep_with_no_change_returns_none_and_returns_the_copy_to_main() {
+    let t = Temp::new("keep-none");
+    let main_repo = repo(&t, "main");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    identity(&home.join("a"));
+    identity(&home.join("b"));
+    let a = hands.copy(Agent::A);
+    let b = hands.copy(Agent::B);
+    write(&a, "a1.txt", "a1\n");
+    add(&a, "a1.txt");
+    let c_a = commit(&a, "agent A");
+    write(&b, "b1.txt", "b1\n");
+    add(&b, "b1.txt");
+    commit(&b, "agent B");
+    let start = hands.peek(Agent::A).unwrap();
+    // No work was done: None, and the copy is back on main.
+    let kept = hands.keep(Agent::A, 0, &start).unwrap();
+    assert!(kept.is_none(), "nothing was kept: {kept:?}");
+    assert_eq!(git(&a, &["branch", "--show-current"]).trim(), "main");
+    assert_eq!(git(&a, &["rev-parse", "HEAD"]).trim(), c_a);
+    assert!(git(&a, &["status", "--porcelain"]).trim().is_empty());
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&a)
+        .args(["rev-parse", "--verify", "refs/ahead/0"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "a ref was saved for nothing");
+}

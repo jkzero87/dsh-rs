@@ -18,6 +18,8 @@ use std::cell::RefCell;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The fake serve script, beside this test file.
@@ -93,6 +95,7 @@ fn step_of(t: &Temp, envs: &[&str], limit: Option<Duration>) -> ServeStep {
         limit,
         protected: None,
         nudge: None,
+        stop: None,
     }
 }
 
@@ -318,6 +321,39 @@ fn a_limit_kills_the_step() {
     match result {
         Ok(text) => panic!("the limit ends the step with an Err, got Ok({text})"),
         Err(e) => assert!(e.contains("limit"), "the Err names the limit: {e}"),
+    }
+}
+
+/// The request: "a serve step with stop set ends its child and returns
+/// `cut: `". The fake's slow mode sleeps 30 seconds before answering the
+/// prompt; the step cuts it when the first frame arrives — the answer of
+/// initialize, an event, never a time — and must end Err starting with
+/// `cut: `, the sleeping child killed at once as on the limit.
+#[test]
+fn a_step_with_stop_set_ends_its_child_and_returns_cut() {
+    let t = Temp::new("cut");
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut step = step_of(&t, &["FAKE_SERVE_MODE=slow"], None);
+    step.stop = Some(Arc::clone(&stop));
+    let stop_w = Arc::clone(&stop);
+    let result = serve_step(
+        &step,
+        "write a.txt",
+        &move |_, _, frame| {
+            // The answer of initialize is the event that the child is
+            // running: cut it then, never by time.
+            if frame.get("id").and_then(Value::as_u64) == Some(1) {
+                stop_w.store(true, Ordering::SeqCst);
+            }
+        },
+        &|_| json!(null),
+    );
+    match result {
+        Ok(text) => panic!("the cut ends the step with an Err, got Ok({text})"),
+        Err(e) => assert!(
+            e.starts_with("cut: "),
+            "the Err starts with `cut: `: {e}"
+        ),
     }
 }
 

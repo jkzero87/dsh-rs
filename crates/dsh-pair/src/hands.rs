@@ -17,7 +17,10 @@
 //! or a fix. [`Hands::work`] reports what a write or a fix did.
 //! [`Hands::show`] and [`Hands::hide`] are a review: the reviewer checks out
 //! the other agent's commit detached, reads its diff, then goes back to its
-//! own branch main. [`Hands::join`] cherry-picks the first commits of a line
+//! own branch main. [`Hands::peek`] and [`Hands::keep`] are the work ahead:
+//! peek puts the other agent's right-now state in the waiting agent's copy,
+//! keep saves what the work ahead did under `refs/ahead/<id>` and brings the
+//! copy back to main. [`Hands::join`] cherry-picks the first commits of a line
 //! into the join clone on top of what main has now, runs the checks the
 //! change needs there, and only then fast-forwards the main repo's branch
 //! main.
@@ -93,6 +96,19 @@ pub struct Work {
     pub left: Vec<String>,
     /// The hash of the line's last commit, the new tip of the line.
     pub head: String,
+}
+
+/// What [`Hands::keep`] saved of a work ahead.
+#[derive(Debug, Clone)]
+pub struct Kept {
+    /// The commit the work ahead started from.
+    pub start: String,
+    /// The tip the work ahead ended at.
+    pub tip: String,
+    /// How many commits since start.
+    pub commits: usize,
+    /// The paths those commits changed, with --no-renames.
+    pub files: Vec<String>,
 }
 
 /// One part of a join: the first `commits` of the `open` commits of one
@@ -300,6 +316,101 @@ impl Hands {
         git(&dir, &["checkout", "--force", "main"])?;
         git(&dir, &["clean", "-fd"])?;
         Ok(())
+    }
+
+    /// Before the work ahead: puts into the agent's copy what the other
+    /// agent has right now, and returns the commit to start from. Err when
+    /// the agent's own copy has uncommitted changes, as show does.
+    ///
+    /// The HEAD of the other copy is fetched and checked out detached in
+    /// the agent's copy; on top of it, what the other has not committed —
+    /// changed, deleted and new files, binary files too, never the ignored
+    /// ones — goes as one commit "the draft of the other agent", and no
+    /// such commit when there is nothing. The other agent works in its
+    /// copy at that moment: it is read only, and its index lock is never
+    /// taken (`git --no-optional-locks`). A file that disappears while it
+    /// is copied is not an error.
+    pub fn peek(&self, agent: Agent) -> Result<String, String> {
+        let dir = self.copy(agent);
+        let status = git(&dir, &["status", "--porcelain"])?;
+        if !status.trim().is_empty() {
+            return Err(format!(
+                "the copy of {} has uncommitted changes:\n{}",
+                agent_dir(agent),
+                status.trim_end()
+            ));
+        }
+        let other = self.copy(agent.other());
+        // The HEAD of the other copy: read there only, never with its
+        // index lock.
+        let tip = git(&other, &["--no-optional-locks", "rev-parse", "HEAD"])?;
+        let tip = tip.trim().to_string();
+        git(&dir, &[OsStr::new("fetch"), other.as_os_str(), OsStr::new(&tip)])?;
+        git(&dir, &["checkout", "--detach", &tip])?;
+        // What the other has not committed, as one commit on top: every
+        // changed, deleted and new file of its status, binary files too;
+        // the ignored ones are not in the status and never come.
+        let status = git(
+            &other,
+            &["--no-optional-locks", "status", "--porcelain", "-uall"],
+        )?;
+        for line in status.lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let kind = line.as_bytes()[1];
+            let mut path = &line[3..];
+            // A rename reads "old -> new"; the new path is what is left.
+            path = match path.rfind(" -> ") {
+                Some(i) => &path[i + 4..],
+                None => path,
+            };
+            let from = other.join(path);
+            let to = dir.join(path);
+            if kind == b'D' {
+                // Deleted in the other copy: gone here too, when it is here.
+                let _ = std::fs::remove_file(&to);
+                continue;
+            }
+            // A file that disappears while it is copied is not an error.
+            match std::fs::read(&from) {
+                Ok(bytes) => {
+                    if let Some(parent) = to.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("cannot make {}: {e}", parent.display()))?;
+                    }
+                    std::fs::write(&to, bytes)
+                        .map_err(|e| format!("cannot write {}: {e}", to.display()))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot read {}: {e}", from.display())),
+            }
+        }
+        // One commit on top, only when there is something.
+        let status = git(&dir, &["status", "--porcelain"])?;
+        if !status.trim().is_empty() {
+            git(&dir, &["add", "-A"])?;
+            git(&dir, &["commit", "-qm", "the draft of the other agent"])?;
+        }
+        head(&dir)
+    }
+
+    /// After the work ahead: commits what is uncommitted in the agent's
+    /// copy as "half done"; when HEAD is not `start`, saves it as
+    /// `refs/ahead/<id>` in that copy and returns the [`Kept`] of the work,
+    /// None when nothing changed. Then the copy goes back to main as hide
+    /// does — also when something before it failed.
+    pub fn keep(&self, agent: Agent, id: usize, start: &str) -> Result<Option<Kept>, String> {
+        let dir = self.copy(agent);
+        let kept = keep_work(id, start, &dir);
+        // The copy goes back to main whatever keep_work did, as hide does.
+        let hidden = git(&dir, &["checkout", "--force", "main"])
+            .and_then(|_| git(&dir, &["clean", "-fd"]).map(|_| ()));
+        match (kept, hidden) {
+            (Ok(kept), Ok(())) => Ok(kept),
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(format!("the copy did not go back to main: {e}")),
+        }
     }
 
     /// After a session that died: abort a rebase or cherry-pick in
@@ -555,6 +666,47 @@ fn agent_dir(agent: Agent) -> &'static str {
         Agent::A => "a",
         Agent::B => "b",
     }
+}
+
+/// What [`Hands::keep`] does before bringing the copy back to main: the
+/// uncommitted goes as one commit "half done"; a HEAD that moved from
+/// `start` is saved as `refs/ahead/<id>` and returned as the [`Kept`].
+fn keep_work(id: usize, start: &str, dir: &Path) -> Result<Option<Kept>, String> {
+    // What the work ahead left uncommitted goes as one commit.
+    let status = git(dir, &["status", "--porcelain"])?;
+    if !status.trim().is_empty() {
+        git(dir, &["add", "-A"])?;
+        git(dir, &["commit", "-qm", "half done"])?;
+    }
+    let tip = head(dir)?;
+    if tip == start {
+        return Ok(None);
+    }
+    let name = format!("refs/ahead/{id}");
+    git(dir, &["update-ref", &name, &tip])?;
+    let range = format!("{start}..HEAD");
+    let count = git(dir, &["rev-list", "--count", &range])?;
+    let commits = count
+        .trim()
+        .parse::<usize>()
+        .map_err(|e| format!("git rev-list --count: {e}"))?;
+    let log = git(
+        dir,
+        &["log", "--no-renames", "--name-only", "--pretty=format:", &range],
+    )?;
+    let mut files = Vec::new();
+    for line in log.lines() {
+        let file = line.trim();
+        if !file.is_empty() && !files.iter().any(|f: &String| f == file) {
+            files.push(file.to_string());
+        }
+    }
+    Ok(Some(Kept {
+        start: start.to_string(),
+        tip,
+        commits,
+        files,
+    }))
 }
 
 /// A normalized absolute path, so git args never depend on the cwd.
