@@ -1284,6 +1284,7 @@ fn agent_thread<E>(
                     });
                     let mut kept: Option<Kept> = None;
                     let seconds;
+                    let mut cut = false;
                     let result = match hands.peek(agent) {
                         Err(e) => {
                             seconds = 0.0;
@@ -1293,6 +1294,9 @@ fn agent_thread<E>(
                             let started = Instant::now();
                             let ahead = worker.ahead(agent, &copy, &task, &stop);
                             seconds = started.elapsed().as_secs_f64();
+                            // stop as ahead ended it, read before keep runs:
+                            // a call that ended by itself must not be cut.
+                            cut = stop.load(Ordering::SeqCst);
                             // keep runs whatever ahead returned.
                             match hands.keep(agent, id, &peeked) {
                                 Ok(k) => {
@@ -1307,7 +1311,7 @@ fn agent_thread<E>(
                     cv.notify_all();
                     let end = match result {
                         Ok(text) => {
-                            if stop.load(Ordering::SeqCst) {
+                            if cut {
                                 AheadEnd::Cut(text)
                             } else if text.is_some() {
                                 AheadEnd::Ready(text)

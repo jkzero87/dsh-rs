@@ -6,7 +6,7 @@ use dsh_pair::hands::{Check, Hands, Kept};
 use dsh_pair::pair::{AheadEnd, CheckEnd, Event, Summary, What, Worker, run};
 use dsh_pair::{Agent, Board, State, Task};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -4141,66 +4141,9 @@ fn the_first_piece_ending_stuck_settles_the_early_piece_and_the_run_ends() {
     assert_eq!(summary.board.state(1), State::Joined, "task 1");
 }
 
-/// A worker that appends its own line to the piece's file and commits it.
-struct OwnLine;
-
-impl Worker for OwnLine {
-    fn works_ahead(&self) -> bool {
-        true
-    }
-
-    fn writes_early(&self) -> bool {
-        true
-    }
-
-    fn write(&self, _agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
-        append(copy, &task.files[0], &format!("{} line\n", task.id));
-        Ok(String::new())
-    }
-
-    fn review(&self, _agent: Agent, _copy: &Path, _task: &Task, _diff: &str) -> Result<Option<String>, String> {
-        Ok(None)
-    }
-
-    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
-        Ok(String::new())
-    }
-}
-
-/// "X has an entry of its own waiting for a join when it begins early: that
-/// entry is joined once and intact." B writes piece 0 (its own line entry);
-/// A writes piece 1; B begins piece 2 early (it needs piece 1). B's own entry
-/// 0 stays on B's line while B does its early write; a join of B's line does
-/// not run while step 4 changes it, so piece 0 joins once, intact.
-#[test]
-fn an_own_entry_of_x_waits_for_a_join_and_joins_once_intact() {
-    let t = Temp::new("early-own-entry");
-    let (main_repo, hands) = setup(&t);
-    let mut board = Board::new();
-    board.add("one", vec!["a.txt".into()], vec![], false).unwrap();
-    board.add("two", vec!["b.txt".into()], vec![], false).unwrap();
-    board.add("three", vec!["c.txt".into()], vec![1], false).unwrap();
-    let summary = run(&hands, board, &OwnLine, &[], Duration::from_secs(60), |_| {})
-        .unwrap();
-    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
-    for id in 0..3 {
-        assert_eq!(summary.board.state(id), State::Joined, "task {id}");
-    }
-    // The early write of piece 2 landed clean.
-    let rec = summary.early.iter().find(|r| r.id == 2).expect("an early record for piece 2");
-    assert_eq!(rec.land, dsh_pair::pair::Land::Clean, "the early piece did not land clean");
-    // B's own entry 0 joined once and intact: "0 line" appears exactly once.
-    let text = read(&main_repo.join("a.txt"));
-    let count = text.lines().filter(|l| *l == "0 line").count();
-    assert_eq!(count, 1, "piece 0 joined {} times: {text}", count);
-    // The early-written piece 2 is in main on its own file.
-    let c = read(&main_repo.join("c.txt"));
-    assert!(c.lines().any(|l| l == "2 line"), "piece 2 is not in main: {c}");
-}
-
-/// The worker of the chain test: the write of piece 0 waits for the end of
-/// the join of 0, the write of piece 1 for the start of the write of 2, and
-/// the write of piece 2 for the start of the write of 1. Each write then
+/// The worker of the chain test: the write of piece 0 waits for the start of
+/// the write of 1, the write of piece 1 for the start of the write of 2, and
+/// the write of piece 2 for the end of the join of 0. Each write then
 /// replaces line 5 + 10 * id of far.txt with "piece ID" and commits.
 struct ChainEarly {
     write1_started: Arc<EventGate>,
@@ -4219,14 +4162,14 @@ impl Worker for ChainEarly {
 
     fn write(&self, _agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         let limit = Duration::from_secs(20);
-        if task.id == 0 && !self.join0_ended.wait(limit) {
-            return Err("the join of piece 0 never ended".into());
+        if task.id == 0 && !self.write1_started.wait(limit) {
+            return Err("the write of piece 1 never started".into());
         }
         if task.id == 1 && !self.write2_started.wait(limit) {
             return Err("the write of piece 2 never started".into());
         }
-        if task.id == 2 && !self.write1_started.wait(limit) {
-            return Err("the write of piece 1 never started".into());
+        if task.id == 2 && !self.join0_ended.wait(limit) {
+            return Err("the join of piece 0 never ended".into());
         }
         let path = copy.join(&task.files[0]);
         let mut lines: Vec<String> = read(&path).lines().map(str::to_string).collect();
@@ -4248,9 +4191,9 @@ impl Worker for ChainEarly {
 }
 
 /// "two early writes in a chain land in order": three pieces on one file, no
-/// needs, no review. The write of piece 0 holds until its join has ended;
-/// the early writes of pieces 1 and 2 wait for each other's start, so the
-/// chain runs in order and both land clean.
+/// needs, no review. The write of piece 0 holds until the write of 1 has
+/// started; the early writes of pieces 1 and 2 wait for each other's start,
+/// so the chain runs in order and both land clean.
 #[test]
 fn two_early_writes_in_a_chain_land_in_order() {
     let t = Temp::new("early-chain");
@@ -4264,9 +4207,9 @@ fn two_early_writes_in_a_chain_land_in_order() {
     board.add("one", vec!["far.txt".into()], vec![], false).unwrap();
     board.add("two", vec!["far.txt".into()], vec![], false).unwrap();
     board.add("three", vec!["far.txt".into()], vec![], false).unwrap();
-    // The gates: the write of 0 waits for the end of the join of 0; the
-    // write of 1 for the start of the write of 2; the write of 2 for the
-    // start of the write of 1. Each with a limit of 20 seconds.
+    // The gates: the write of 0 waits for the start of the write of 1; the
+    // write of 1 for the start of the write of 2; the write of 2 for the end
+    // of the join of 0. Each with a limit of 20 seconds.
     let write1_started = Arc::new(EventGate::new(What::Write, 1, 1, true));
     let write2_started = Arc::new(EventGate::new(What::Write, 2, 1, true));
     let join0_ended = Arc::new(EventGate::new(What::Join, 0, 1, false));
@@ -4278,6 +4221,9 @@ fn two_early_writes_in_a_chain_land_in_order() {
     let s0 = join0_ended.sink();
     let s1 = write1_started.sink();
     let s2 = write2_started.sink();
+    // Piece 0 is an entry of B's own line: count the Join events that carry it.
+    let piece0_joins = Arc::new(AtomicUsize::new(0));
+    let piece0_joins_seen = Arc::clone(&piece0_joins);
     let summary = run(
         &hands,
         board,
@@ -4288,6 +4234,9 @@ fn two_early_writes_in_a_chain_land_in_order() {
             s0(e);
             s1(e);
             s2(e);
+            if e.what == What::Join && e.joined.contains(&0) {
+                piece0_joins_seen.fetch_add(1, Ordering::SeqCst);
+            }
         },
     )
     .unwrap();
@@ -4317,4 +4266,14 @@ fn two_early_writes_in_a_chain_land_in_order() {
         }
         assert_eq!(lines[n - 1], &format!("line {n}"), "far.txt line {n}: {far:?}");
     }
+    // Piece 0 is an entry of B's own line: it appears once in far.txt, and
+    // it is in the joined list of exactly one Join event, while B writes
+    // piece 2 early.
+    assert_eq!(lines.iter().filter(|l| **l == "piece 0").count(), 1, "far.txt: {far:?}");
+    assert_eq!(
+        piece0_joins.load(Ordering::SeqCst),
+        1,
+        "piece 0 is in the joined list of {} Join events",
+        piece0_joins.load(Ordering::SeqCst)
+    );
 }
