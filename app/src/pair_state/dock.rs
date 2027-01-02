@@ -80,6 +80,9 @@ pub fn open_agent_dock_values(state: &ChatState, now: Instant) -> Vec<AgentDockV
 ///   in the step's inner session — the dock draws it in
 ///   [`crate::theme::nn_amber`]. It wins over every other word, also when
 ///   the agent has no current step;
+/// - `"ahead"` while the agent's current step works ahead on the piece the
+///   other agent writes — the work ahead is the agent's activity, never the
+///   piece's progress, and the zone shows it in place of the waiting text;
 /// - `"tool"` while a tool call of the step runs;
 /// - `"writes"` while the stream has a live rate;
 /// - `"reads"` while the step runs and none of those holds;
@@ -100,6 +103,9 @@ pub fn agent_now_word(state: &ChatState, agent: &str, now: Instant) -> &'static 
     let Some((_, step)) = current_agent_step(state, agent) else {
         return "waits";
     };
+    if step.word == "ahead" {
+        return "ahead";
+    }
     if step
         .inner
         .items
@@ -205,12 +211,18 @@ pub struct PairAgentRow {
 /// up over its steps of the current turn only — finished and running — each
 /// inner state's `rate_tokens` and `rate_ms`, then [`crate::state::avg_rate`].
 /// A new step of the turn never resets it; the steps of the earlier turns do
-/// not join. `None` (a dash) until there is a sample.
+/// not join. A step that works ahead is the agent's activity, never the
+/// piece's progress, and its time and tokens never join the average: the
+/// average stays as if the ahead step did not exist. `None` (a dash) until
+/// there is a sample.
 pub fn agent_avg_rate(state: &ChatState, agent: &str) -> Option<u32> {
     let mut tokens = 0u64;
     let mut ms = 0u64;
     for step in state.pair_steps.values() {
-        if step.agent == agent && step.turn == state.current_turn {
+        if step.agent == agent
+            && step.turn == state.current_turn
+            && step.word != "ahead"
+        {
             let (t, m) = step.inner.rate_totals();
             tokens = tokens.saturating_add(t);
             ms = ms.saturating_add(m);

@@ -19,8 +19,9 @@ use crate::state::{
 use crate::state::ContextParts;
 
 /// One step of a two-agent turn: the agent, its task, the word of the
-/// step (`write`, `review`, `fix`, `join`, `build`, or the implicit
-/// `plan` for the planner and `check` for the checker —
+/// step (`write`, `review`, `fix`, `join`, `build`, `ahead` — the free
+/// agent working ahead on the piece the other agent writes — or the
+/// implicit `plan` for the planner and `check` for the checker —
 /// [`implicit_step`]), the
 /// task title, the turn it opened in, the start and end times in epoch
 /// milliseconds, whether it is still running, and its own inner
@@ -311,7 +312,10 @@ impl crate::state::ChatState {
     /// One `pair/step`: started opens a step; not started closes it.
     /// A write, review or fix starting puts its task in progress; the
     /// end of a join puts it completed. A build is not agent work, as a
-    /// join is: it never moves a task's state.
+    /// join is: it never moves a task's state. An ahead step — the free
+    /// agent working ahead on the piece the other agent writes — opens
+    /// and closes like the others and never moves a task's state: it is
+    /// the agent's activity, never the piece's progress.
     pub(crate) fn apply_pair_step(&mut self, data: &Value, ch: &mut Changes) {
         let Some(agent) = data
             .get("agent")

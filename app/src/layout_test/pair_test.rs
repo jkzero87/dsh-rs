@@ -859,6 +859,133 @@ async fn two_agent_dock_zones_stay_inside_their_cells_with_longest_texts(
     }
 }
 
+/// The two-agent wide dock with B writing piece 0 and A working ahead on
+/// it, at 1000 px and 1700 px of window width: A's zone shows "ahead" in
+/// place of the waiting text and B's zone its own word; every text stays
+/// inside its cell, nothing overlaps and the dock keeps its 216 px.
+#[gpui_kit::test]
+async fn the_dock_with_b_writing_and_a_working_ahead_keeps_every_text_inside(
+    cx: &mut TestAppContext,
+) {
+    for width in [1000., 1700.] {
+        let capture = probe();
+        let cap = capture.clone();
+        let (view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                // Defaults, so the saved layout.json cannot leak in.
+                view.reading_width_pref = None;
+                view.sidebar_width_pref = None;
+                {
+                    let state = view.active_state_mut().unwrap();
+                    // B writes piece 0; A works ahead on it.
+                    state.apply(crate::state::AppMsg::Event(agent_pair_step(100, "B", 0, "one", "write", true)));
+                    state.apply(crate::state::AppMsg::Event(agent_pair_step(110, "A", 0, "one", "ahead", true)));
+                }
+                seed_agent_text_states(&mut view, cx);
+                view.scroller.update(cx, |s, cx| s.append(2, cx));
+                view
+            })
+        })
+        .await;
+        // The words of the two zones, from the state: A "ahead" in place
+        // of the waiting text, B its own word. B's live deltas go in
+        // here, 300 ms into the past of the assertion's now — the live
+        // rate needs a 200 ms span inside its 1000 ms window.
+        cx.update(|app| {
+            view.update(app, |view, _| {
+                let state = view.active_state_mut().unwrap();
+                let now = Instant::now();
+                let t0 = now - Duration::from_millis(300);
+                state.apply_agent_delta("B", Some(0), 1, "text", "Writing", t0);
+                state.apply_agent_delta("B", Some(0), 1, "text", " the piece.", now);
+                assert_eq!(crate::pair_state::agent_now_word(state, "A", now), "ahead");
+                assert_eq!(crate::pair_state::agent_now_word(state, "B", now), "writes");
+            });
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let bounds = capture.borrow();
+        let get = |name: &str| -> Bounds<Pixels> {
+            bounds
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no bounds captured for `{name}` at {width}"))
+        };
+        let inside = |el: Bounds<Pixels>, cell: Bounds<Pixels>, name: &str| {
+            assert!(
+                f32::from(el.origin.x) >= f32::from(cell.origin.x)
+                    && f32::from(el.origin.y) >= f32::from(cell.origin.y)
+                    && f32::from(el.origin.x) + f32::from(el.size.width)
+                        <= f32::from(cell.origin.x) + f32::from(cell.size.width)
+                    && f32::from(el.origin.y) + f32::from(el.size.height)
+                        <= f32::from(cell.origin.y) + f32::from(cell.size.height),
+                "{name} is not inside its cell at {width}: {el:?} vs {cell:?}"
+            );
+        };
+        let no_overlap = |left: Bounds<Pixels>, right: Bounds<Pixels>, name: &str| {
+            assert!(
+                f32::from(left.origin.x) + f32::from(left.size.width)
+                    <= f32::from(right.origin.x) + 0.5,
+                "{name} overlaps at {width}: {left:?} vs {right:?}"
+            );
+        };
+        // The dock keeps its 216 px.
+        let dock = get("dock");
+        assert!(
+            (f32::from(dock.size.height) - 216.).abs() <= 1.,
+            "the dock is not 216 px tall at {width}: {dock:?}"
+        );
+        // The CONTEXT cell: the letters, bars and percents inside, no
+        // overlap in the row.
+        let context = get("cell-context");
+        inside(get("cell-context-header"), context, "cell-context-header");
+        for key in ["a", "b"] {
+            let row = get(&format!("cell-context-{key}-row"));
+            let letter = get(&format!("cell-context-{key}-letter"));
+            let bar = get(&format!("cell-context-{key}-bar"));
+            let pct = get(&format!("cell-context-{key}-pct"));
+            inside(row, context, &format!("cell-context-{key}-row"));
+            inside(letter, row, &format!("cell-context-{key}-letter"));
+            inside(bar, row, &format!("cell-context-{key}-bar"));
+            inside(pct, row, &format!("cell-context-{key}-pct"));
+            no_overlap(letter, bar, &format!("cell-context-{key}-letter/bar"));
+            no_overlap(bar, pct, &format!("cell-context-{key}-bar/pct"));
+        }
+        // The SPEED cell: both blocks inside, no overlap — letter/average,
+        // word/time.
+        let speed = get("cell-speed");
+        inside(get("cell-speed-title"), speed, "cell-speed-title");
+        for key in ["a", "b"] {
+            let block = get(&format!("cell-speed-now-{key}-block"));
+            let letter = get(&format!("cell-speed-now-{key}-letter"));
+            let avg = get(&format!("cell-speed-now-{key}-avg"));
+            let word = get(&format!("cell-speed-now-{key}-word"));
+            let time = get(&format!("cell-speed-now-{key}-time"));
+            inside(block, speed, &format!("cell-speed-now-{key}-block"));
+            inside(letter, block, &format!("cell-speed-now-{key}-letter"));
+            inside(avg, block, &format!("cell-speed-now-{key}-avg"));
+            inside(word, block, &format!("cell-speed-now-{key}-word"));
+            inside(time, block, &format!("cell-speed-now-{key}-time"));
+            no_overlap(letter, avg, &format!("cell-speed-now-{key}-letter/avg"));
+            no_overlap(word, time, &format!("cell-speed-now-{key}-word/time"));
+        }
+        // A's word is drawn ("ahead"), not a dash: it has width.
+        assert!(
+            f32::from(get("cell-speed-now-a-word").size.width) >= 30.,
+            "A's word is not drawn at {width}"
+        );
+        // The task line inside, label before value.
+        let tasks_row = get("cell-speed-tasks-row");
+        let tasks_label = get("cell-speed-tasks-label");
+        let tasks_value = get("cell-speed-tasks-value");
+        inside(tasks_row, speed, "cell-speed-tasks-row");
+        no_overlap(tasks_label, tasks_value, "tasks label/value");
+    }
+}
+
 /// The two-agent switch on the wire (Juan 2026-12-29): the number is the
 /// window's — every session uses it — and a prompt on 2 carries
 /// `"agents": 2`, while a prompt on 1 is the one of today, the key absent.

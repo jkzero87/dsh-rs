@@ -1264,3 +1264,81 @@ fn the_running_step_without_tool_and_rate_makes_the_agent_reads() {
     let now = Instant::now();
     assert_eq!(agent_now_word(&st, "A", now), "reads");
 }
+
+#[test]
+fn the_work_ahead_step_is_separate_and_leaves_the_piece_as_if_it_did_not_exist() {
+    // Two runs of the same turn: B writes piece 0, A works ahead on it
+    // and is cut, B ends. One run carries the ahead step, the other does
+    // not: the task list, the letter and the times are equal.
+    let run = |with_ahead: bool| {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(env(150, "pair/plan", json!({ "tasks": [{ "title": "one" }] }))));
+        st.apply(AppMsg::Event(pair_step(200, "B", 0, "one", "write", true)));
+        if with_ahead {
+            st.apply(AppMsg::Event(pair_step(300, "A", 0, "one", "ahead", true)));
+            // A rate sample of the ahead step: it never joins the
+            // average of A.
+            st.agent_step_mut(1).unwrap().inner.note_rate(5000, Duration::from_secs(10));
+            st.apply(AppMsg::Event(pair_step(400, "A", 0, "one", "ahead", false)));
+        }
+        st.apply(AppMsg::Event(pair_step(500, "B", 0, "one", "write", false)));
+        st.apply(AppMsg::Event(env(600, "turn/end", json!({ "reason": { "kind": "completed" } }))));
+        st
+    };
+    let with = run(true);
+    let without = run(false);
+    // The steps of A and B are separate: B's write and A's ahead, own
+    // rows, own keys, both closed.
+    assert_eq!(
+        agent_summaries(&with),
+        vec![
+            ("B".into(), "write".into(), "one".into(), Some(0), false),
+            ("A".into(), "ahead".into(), "one".into(), Some(0), false),
+        ]
+    );
+    // The task list: B's write put the task in progress; the ahead step
+    // never moves it.
+    assert_eq!(with.todos, without.todos);
+    assert_eq!(with.todos.as_ref().unwrap()[0].status, TodoStatus::InProgress);
+    // The letter: B writes the piece in both runs, and the piece time
+    // is the same.
+    let piece_with = piece_time(&with, 0);
+    let piece_without = piece_time(&without, 0);
+    assert_eq!(piece_with, piece_without);
+    assert_eq!(
+        piece_with.map(|(agent, _time, running)| (agent, running)),
+        Some(("B".to_string(), false))
+    );
+    // The times: the ended rows' sums equal, A at 0 (no piece step) and
+    // B at the write's 300 ms.
+    let rows_with = ended_pair_rows(&with);
+    let rows_without = ended_pair_rows(&without);
+    assert_eq!(rows_with.len(), 2);
+    for (w, wo) in rows_with.iter().zip(rows_without.iter()) {
+        assert_eq!(w.agent, wo.agent);
+        assert_eq!(w.now_word, wo.now_word);
+        assert_eq!(w.now_elapsed, wo.now_elapsed);
+        assert_eq!(w.avg, wo.avg);
+    }
+    assert_eq!(rows_with[0].agent, "A");
+    assert_eq!(rows_with[0].now_elapsed, Duration::ZERO);
+    assert_eq!(rows_with[1].agent, "B");
+    assert_eq!(rows_with[1].now_elapsed, Duration::from_millis(300));
+    // The average of A: the rate sample of the ahead step never joins.
+    assert_eq!(agent_avg_rate(&with, "A"), agent_avg_rate(&without, "A"));
+    assert_eq!(agent_avg_rate(&with, "A"), None);
+}
+
+#[test]
+fn the_ahead_step_makes_the_agent_zone_show_ahead() {
+    let mut st = ChatState::new("/work");
+    st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+    st.apply(AppMsg::Event(pair_step(200, "B", 0, "one", "write", true)));
+    st.apply(AppMsg::Event(pair_step(300, "A", 0, "one", "ahead", true)));
+    let now = Instant::now();
+    // A's zone shows the work ahead while it runs, in place of the
+    // waiting text; B's own word is not changed by it.
+    assert_eq!(agent_now_word(&st, "A", now), "ahead");
+    assert_ne!(agent_now_word(&st, "B", now), "ahead");
+}
