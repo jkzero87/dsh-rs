@@ -5052,3 +5052,21 @@ All 48 two-agent runs of the session logs, 420.1 minutes from the first to the l
 - Time at each moment: both agents working 193.5 min, one working 148.1, none 78.5. Medians per run: 6.5 min of span, 2.4 / 1.3 / 1.3. The 12 runs since 2026-12-31 01:37, when the joins changed: 103.7 min, 48.2 / 42.5 / 13.0.
 - The 305.1 minutes of waiting (the idle agent of each "one" moment, twice each "none" moment), each second to one cause: a join or a build runs 110.7, no piece is left 83.7, the other agent plans 74.4, the next piece NEEDS one not done 25.6, a fix runs 10.4, other 0.3.
 - Word penalty of today: 18 words at -4, joined engine; medians of 14 sessions without it and 4 with it: hesitation words per 1,000 17.2 and 4.5, reasoning/arguments 2.45 and 1.96. Different tasks, so this is not a controlled comparison.
+
+## Work ahead of a waiting agent, 2027-01-01 and 02
+
+A free agent took the next piece or a part of the current one, in three real runs.
+
+- Work ahead on the piece that the other agent was writing at the same time was right in substance (55 lines against 66, 126 against 131), and useless: both did the same.
+- Work ahead on the next piece was cut after 46 seconds, when the other agent reached that piece, with nothing committed.
+
+So the agent that begins a piece now keeps it, and lands it on top when the pieces below are joined. SpecLM (arXiv 2612.30721) reports the same: to revise instead of to roll back gave 2.34x against 1.34x with four agents.
+
+Two faults found by reading the code, not by its tests:
+
+- The wait ended at the first closed piece of the base instead of the last.
+- The line of an agent could not be joined while it wrote early.
+
+Six tests had passed: each had a base of one piece.
+
+Tests that depend on the order of threads, joins and git cost two sessions, 48 and 14 minutes. Written out beforehand, the same test took 7.
