@@ -999,8 +999,9 @@ pub(crate) struct Segment {
     pub(crate) piped: bool,
     /// Its output does not reach the model as it is: a pipe or a redirect.
     pub(crate) diverted: bool,
-    /// One of its words holds a glob character (`*`, `?`, `[`, `]`): the
-    /// word keeps it as plain text.
+    /// One of its words holds a glob character (`*`, `?` or `[`) outside
+    /// quotes: the word keeps it as plain text. A character inside `'...'`
+    /// or `"..."` does not mark the word, and `]` never does.
     pub(crate) glob: bool,
 }
 
@@ -1126,14 +1127,23 @@ fn reader(words: &[String]) -> Option<Vec<(String, Seen)>> {
 pub(crate) fn split_command(command: &str) -> Option<Vec<Segment>> {
     let mut segments: Vec<Segment> = Vec::new();
     let mut words: Vec<String> = Vec::new();
+    // One entry per word in `words`: whether it holds a glob character
+    // outside quotes. The characters inside quotes leave no trace on the
+    // words, so this must be tracked while scanning.
+    let mut word_globs: Vec<bool> = Vec::new();
     let mut word: Option<String> = None;
+    let mut word_glob = false;
     let (mut and, mut diverted, mut piped) = (false, false, false);
     let mut chars = command.trim().chars().peekable();
     loop {
         let next = chars.next();
         match next {
             None | Some(';' | '\n' | '|' | '&') => {
-                words.extend(word.take());
+                if let Some(w) = word.take() {
+                    words.push(w);
+                    word_globs.push(word_glob);
+                }
+                word_glob = false;
                 let double = next.is_some() && chars.peek() == next.as_ref();
                 let is_pipe = next == Some('|');
                 if (next == Some('&')) != double && next != Some('\n') {
@@ -1150,7 +1160,7 @@ pub(crate) fn split_command(command: &str) -> Option<Vec<Segment>> {
                     }
                     return None;
                 }
-                let glob = words.iter().any(|word| word.contains(['*', '?', '[', ']']));
+                let glob = word_globs.contains(&true);
                 segments.push(Segment {
                     words: std::mem::take(&mut words),
                     and,
@@ -1159,6 +1169,7 @@ pub(crate) fn split_command(command: &str) -> Option<Vec<Segment>> {
                     glob,
                 });
                 words.clear();
+                word_globs.clear();
                 piped = is_pipe;
                 diverted = false;
                 if !is_pipe {
@@ -1171,7 +1182,13 @@ pub(crate) fn split_command(command: &str) -> Option<Vec<Segment>> {
                     break;
                 }
             }
-            Some(c) if c.is_whitespace() => words.extend(word.take()),
+            Some(c) if c.is_whitespace() => {
+                if let Some(w) = word.take() {
+                    words.push(w);
+                    word_globs.push(word_glob);
+                }
+                word_glob = false;
+            }
             Some('\'') => {
                 let word = word.get_or_insert_default();
                 loop {
@@ -1201,7 +1218,11 @@ pub(crate) fn split_command(command: &str) -> Option<Vec<Segment>> {
                 if only_stderr {
                     word = None;
                 }
-                words.extend(word.take());
+                if let Some(w) = word.take() {
+                    words.push(w);
+                    word_globs.push(word_glob);
+                }
+                word_glob = false;
                 while chars.peek().is_some_and(|c| *c == ' ' || *c == '>') {
                     chars.next();
                 }
@@ -1217,7 +1238,15 @@ pub(crate) fn split_command(command: &str) -> Option<Vec<Segment>> {
             Some('$' | '`' | '\\' | '(' | ')' | '{' | '}' | '<' | '#' | '!') => {
                 return None;
             }
-            Some(c) => word.get_or_insert_default().push(c),
+            Some(c) => {
+                // Only a glob character outside quotes marks the word; the
+                // quotes above leave it clean, and `]` stays a plain
+                // character as it was before ea01a91.
+                if matches!(c, '*' | '?' | '[') {
+                    word_glob = true;
+                }
+                word.get_or_insert_default().push(c);
+            }
         }
     }
     Some(segments)
@@ -1253,6 +1282,9 @@ mod tests {
         assert_eq!(reads("head -30 a.rs"), one("a.rs", Seen::Lines(1, 30)));
         assert_eq!(reads("tail -n +7 a.rs"), one("a.rs", Seen::Lines(7, TO_END)));
         assert_eq!(reads("tail -n 7 a.rs"), one("a.rs", Seen::Last(7)));
+        // A glob character inside quotes leaves the word plain, so the read
+        // still counts; the unquoted `cat *.rs` below stays empty.
+        assert_eq!(reads("echo \"*.rs\"; cat a.rs"), one("a.rs", Seen::Lines(1, TO_END)));
         assert_eq!(
             reads("cd app && grep -n \"a\\|b\" x.rs | head -5; echo '--- $x'; sed -n 1,20p x.rs"),
             one("app/x.rs", Seen::Lines(1, 20))
