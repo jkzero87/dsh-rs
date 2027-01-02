@@ -1585,10 +1585,11 @@ impl EventGate {
 }
 
 /// The worker of the one-join test: plain writes and clean reviews. B
-/// writes the decoy task 2 after task 0, so B is busy while A reviews task 0
-/// and writes task 1; the join runs when A's write of task 1 ends, and by
-/// then all three pieces are on their lines, so the group carries them in
-/// one join.
+/// writes the decoy task 2 after task 0. The join of tasks 0 and 1 runs when
+/// A's write of task 1 ends: the sink of the test holds B past its own write
+/// end, until that join has ended, so the join thread never finds B busy with
+/// the decoy while A's piece is off its line, and never finds an agent idle
+/// with a joinable line before both pieces are on their lines.
 struct OneJoinWorker {
     write1: Arc<EventGate>,
     decoy: Arc<EventGate>,
@@ -1635,13 +1636,14 @@ fn both_agents_finish_independent_pieces_in_one_join_with_one_run_of_the_checks(
     board.add("three", vec!["mod.txt".into(), "three.txt".into()], vec![], false).unwrap();
     // The check runs only for a join that changes one.txt or two.txt: it
     // counts the runs of the checks. The decoy task 2 shares mod.txt with
-    // task 0, the same module, so B — the writer of task 0 — takes it and
-    // no Ready task of another module is tied to a ToJoin one; B is busy
-    // with the decoy (gated on the end of the write of task 1) while A
-    // writes task 1. The join runs when A's write of task 1 ends and A is
-    // idle: the pieces of tasks 0 and 1 are on their lines, so the group
-    // carries them in one join. The decoy's own join, if it runs apart,
-    // changes three.txt and runs only the second check.
+    // task 0, the same module, so no Ready task of another module is tied
+    // to a ToJoin one. A's write of task 1 waits for the end of the write
+    // of task 0, so B's piece is on its line first. The join runs when A's
+    // write of task 1 ends: the sink holds B past its own write end until
+    // that join has ended, so the join thread finds both agents not busy
+    // and both lines with a start, and the group carries tasks 0 and 1 in
+    // one join. The decoy's own join, if it runs apart, changes three.txt
+    // and runs only the second check.
     let counter = t.root.join("counter");
     let check = counting_check(&counter, vec!["one.txt".into(), "two.txt".into()]);
     // A second check whose paths are the decoy's file: the decoy's join, if
@@ -1656,12 +1658,21 @@ fn both_agents_finish_independent_pieces_in_one_join_with_one_run_of_the_checks(
     // the write of task 1, so B is busy until both pieces are on the lines.
     let write1 = Arc::new(EventGate::new(What::Write, 0, 1, false));
     let decoy = Arc::new(EventGate::new(What::Write, 1, 1, false));
+    // The gate of the hold: it opens at the end of the join of task 0.
+    let join_end = Arc::new(EventGate::new(What::Join, 0, 1, false));
     let worker = OneJoinWorker {
         write1: Arc::clone(&write1),
         decoy: Arc::clone(&decoy),
     };
     let write1_sink = write1.sink();
     let decoy_sink = decoy.sink();
+    let join_end_sink = join_end.sink();
+    let keep = Arc::new(Mutex::new(Vec::new()));
+    let keep_sink = {
+        let keep = Arc::clone(&keep);
+        move |e: &Event| keep.lock().unwrap().push(e.clone())
+    };
+    let join_hold = Arc::clone(&join_end);
     let checks = [check, decoy_check];
     let summary = run(
         &hands,
@@ -1670,8 +1681,17 @@ fn both_agents_finish_independent_pieces_in_one_join_with_one_run_of_the_checks(
         &checks,
         Duration::from_secs(60),
         move |e: &Event| {
+            keep_sink(e);
             write1_sink(e);
-            decoy_sink(e)
+            decoy_sink(e);
+            join_end_sink(e);
+            // The end of the write of task 0, in B: hold B here until the
+            // join of task 0 has ended. The hold is on the event, never on
+            // time; when the limit came first the run ends and the
+            // assertions below report it.
+            if e.what == What::Write && !e.started && e.id == 0 && e.agent == Agent::B {
+                let _ = join_hold.wait(Duration::from_secs(60));
+            }
         },
     )
     .unwrap();
@@ -1683,6 +1703,14 @@ fn both_agents_finish_independent_pieces_in_one_join_with_one_run_of_the_checks(
     // the checks, not one after another.
     let ran = std::fs::read_to_string(&counter).unwrap_or_default();
     assert_eq!(ran.lines().count(), 1, "check runs: {ran}");
+    // The one join carried both pieces: the join of task 0 ends with tasks
+    // 0 and 1 joined in it.
+    let saw = keep.lock().unwrap();
+    let group = saw
+        .iter()
+        .find(|e| e.what == What::Join && !e.started && e.id == 0)
+        .expect("the join of task 0 ended");
+    assert_eq!(group.joined, vec![0, 1], "the join of task 0");
     // Main has the pieces.
     assert!(read(&main_repo.join("one.txt")).contains("written"));
     assert!(read(&main_repo.join("two.txt")).contains("written"));
