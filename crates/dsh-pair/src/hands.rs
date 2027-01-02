@@ -17,11 +17,11 @@
 //! or a fix. [`Hands::work`] reports what a write or a fix did.
 //! [`Hands::show`] and [`Hands::hide`] are a review: the reviewer checks out
 //! the other agent's commit detached, reads its diff, then goes back to its
-//! own branch main. [`Hands::peek`] and [`Hands::keep`] are the work ahead:
-//! peek puts the other agent's right-now state in the waiting agent's copy,
-//! keep saves what the work ahead did under `refs/ahead/<id>` and brings the
-//! copy back to main. [`Hands::join`] cherry-picks the first commits of a line
-//! into the join clone on top of what main has now, runs the checks the
+//! own branch main. [`Hands::peek`] and [`Hands::keep_early`] are the early
+//! write: peek puts the other agent's right-now state in the waiting agent's
+//! copy, keep_early saves what the early write did under `refs/early/<id>`
+//! and brings the copy back to main. [`Hands::join`] cherry-picks the first
+//! commits of a line into the join clone on top of what main has now, runs the checks the
 //! change needs there, and only then fast-forwards the main repo's branch
 //! main.
 //!
@@ -125,12 +125,12 @@ pub struct Work {
     pub head: String,
 }
 
-/// What [`Hands::keep`] saved of a work ahead.
+/// What [`Hands::keep_early`] saved of an early write.
 #[derive(Debug, Clone)]
 pub struct Kept {
-    /// The commit the work ahead started from.
+    /// The commit the early write started from.
     pub start: String,
-    /// The tip the work ahead ended at.
+    /// The tip the early write ended at.
     pub tip: String,
     /// How many commits since start.
     pub commits: usize,
@@ -141,9 +141,9 @@ pub struct Kept {
     pub subjects: Vec<String>,
 }
 
-/// What [`Hands::peek`] leaves: the commit the work ahead starts from — the
+/// What [`Hands::peek`] leaves: the commit the early write starts from — the
 /// head of the copy after the draft — and the commit branch main had before
-/// peek, which [`Hands::keep`] brings back whatever the work ahead did.
+/// peek, which [`Hands::keep_early`] brings back whatever the early write did.
 #[derive(Debug, Clone)]
 pub struct Peeked {
     pub start: String,
@@ -390,11 +390,11 @@ impl Hands {
         Ok(())
     }
 
-    /// Before the work ahead: puts into the agent's copy what the other
+    /// Before the early write: puts into the agent's copy what the other
     /// agent has right now, and returns the commit to start from with the
-    /// commit branch main had before peek, which keep brings back whatever
-    /// the work ahead did. Err when the agent's own copy has uncommitted
-    /// changes, as show does.
+    /// commit branch main had before peek, which keep_early brings back
+    /// whatever the early write did. Err when the agent's own copy has
+    /// uncommitted changes, as show does.
     ///
     /// The HEAD of the other copy is fetched and checked out detached in
     /// the agent's copy; on top of it, what the other has not committed —
@@ -440,8 +440,8 @@ impl Hands {
             Some(commit) => commit.to_string(),
         };
         let tip = tip.trim().to_string();
-        // The commit branch main had before peek: keep brings it back
-        // whatever the work ahead did to the copy.
+        // The commit branch main had before peek: keep_early brings it back
+        // whatever the early write did to the copy.
         let main = git(&dir, &["rev-parse", "main"])?.trim().to_string();
         git(&dir, &[OsStr::new("fetch"), other.as_os_str(), OsStr::new(&tip)])?;
         // From the checkout on the copy changes: any error returns it to
@@ -456,34 +456,12 @@ impl Hands {
         }
     }
 
-    /// After the work ahead: commits what is uncommitted in the agent's
+    /// After an early write: commits what is uncommitted in the agent's
     /// copy as "half done"; when HEAD is not `start`, saves it as
-    /// `refs/ahead/<id>` in that copy and returns the [`Kept`] of the work,
-    /// None when nothing changed. Then the copy goes back to main as hide
-    /// does — also when something before it failed — at the commit main had
-    /// before peek, whatever the work ahead did to the branch: what it
-    /// committed is saved under `refs/ahead/<id>`.
-    pub fn keep(
-        &self,
-        agent: Agent,
-        id: usize,
-        peeked: &Peeked,
-    ) -> Result<Option<Kept>, String> {
-        let dir = self.copy(agent);
-        let kept = keep_work(id, &peeked.start, &dir, "ahead");
-        // The copy goes back to main at the commit main had before peek,
-        // whatever keep_work did, as hide does.
-        let hidden = back_to_main(&dir, &peeked.main);
-        match (kept, hidden) {
-            (Ok(kept), Ok(())) => Ok(kept),
-            (Err(e), _) => Err(e),
-            (_, Err(e)) => Err(format!("the copy did not go back to main: {e}")),
-        }
-    }
-
-    /// After an early write: as [`Hands::keep`], but the work of the piece
-    /// is saved under `refs/early/<id>`, the ref of the early write, and
-    /// the copy goes back to main whatever happened.
+    /// `refs/early/<id>`, the ref of the early write, and returns the
+    /// [`Kept`] of the work, None when nothing changed. Then the copy goes
+    /// back to main as hide does — also when something before it failed —
+    /// at the commit main had before peek.
     pub fn keep_early(
         &self,
         agent: Agent,
@@ -491,7 +469,7 @@ impl Hands {
         peeked: &Peeked,
     ) -> Result<Option<Kept>, String> {
         let dir = self.copy(agent);
-        let kept = keep_work(id, &peeked.start, &dir, "early");
+        let kept = keep_work(id, &peeked.start, &dir);
         let hidden = back_to_main(&dir, &peeked.main);
         match (kept, hidden) {
             (Ok(kept), Ok(())) => Ok(kept),
@@ -536,19 +514,6 @@ impl Hands {
             return Err(fail_text(&args, &out));
         }
         Ok(Some(files))
-    }
-
-    /// Before a write whose piece the other agent worked ahead on: fetch
-    /// what its work ahead kept — `refs/ahead/<id>` of the other copy —
-    /// into this copy, so the commits exist there. Nothing is applied: the
-    /// commits are only fetched, and the worker decides what to take of
-    /// them.
-    pub fn fetch_ahead(&self, agent: Agent, id: usize) -> Result<(), String> {
-        let dir = self.copy(agent);
-        let other = self.copy(agent.other());
-        let name = format!("refs/ahead/{id}");
-        git(&dir, &[OsStr::new("fetch"), other.as_os_str(), OsStr::new(&name)])
-            .map(|_| ())
     }
 
     /// After a session that died: abort a rebase or cherry-pick in
@@ -876,10 +841,10 @@ fn copy_file(other: &Path, dir: &Path, path: &str) -> Result<(), String> {
 }
 
 /// The copy goes back to main at `main`, the commit branch main had before
-/// peek, whatever the work ahead did: when main is checked out it is reset
+/// peek, whatever the early write did: when main is checked out it is reset
 /// to that commit, else the branch is moved to it and checked out; then
-/// `git clean -fd`, as hide does. What the work ahead committed is already
-/// saved under `refs/ahead/<id>` by [`keep_work`].
+/// `git clean -fd`, as hide does. What the early write committed is already
+/// saved under `refs/early/<id>` by [`keep_work`].
 fn back_to_main(dir: &Path, main: &str) -> Result<(), String> {
     let branch = git(dir, &["branch", "--show-current"])?;
     if branch.trim() == "main" {
@@ -892,12 +857,11 @@ fn back_to_main(dir: &Path, main: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What [`Hands::keep`] and [`Hands::keep_early`] do before bringing the
-/// copy back to main: the uncommitted goes as one commit "half done"; a
-/// HEAD that moved from `start` is saved as `refs/<kind>/<id>` — "ahead" or
-/// "early" — and returned as the [`Kept`].
-fn keep_work(id: usize, start: &str, dir: &Path, kind: &str) -> Result<Option<Kept>, String> {
-    // What the work ahead left uncommitted goes as one commit.
+/// What [`Hands::keep_early`] does before bringing the copy back to main:
+/// the uncommitted goes as one commit "half done"; a HEAD that moved from
+/// `start` is saved as `refs/early/<id>` and returned as the [`Kept`].
+fn keep_work(id: usize, start: &str, dir: &Path) -> Result<Option<Kept>, String> {
+    // What the early write left uncommitted goes as one commit.
     let status = git(dir, &["status", "--porcelain"])?;
     if !status.trim().is_empty() {
         git(dir, &["add", "-A"])?;
@@ -907,7 +871,7 @@ fn keep_work(id: usize, start: &str, dir: &Path, kind: &str) -> Result<Option<Ke
     if tip == start {
         return Ok(None);
     }
-    let name = format!("refs/{kind}/{id}");
+    let name = format!("refs/early/{id}");
     git(dir, &["update-ref", &name, &tip])?;
     let range = format!("{start}..HEAD");
     let count = git(dir, &["rev-list", "--count", &range])?;

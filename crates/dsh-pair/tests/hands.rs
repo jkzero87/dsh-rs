@@ -1178,9 +1178,9 @@ fn work_is_err_when_the_copy_is_not_on_branch_main() {
     assert!(hands.work(Agent::A, &start.commit).is_ok());
 }
 
-// The work ahead: peek puts the other agent's right-now state in the
-// waiting agent's copy; keep saves what the work ahead did and brings the
-// copy back to main.
+// The early write: peek puts the other agent's right-now state in the
+// waiting agent's copy; keep_early saves what the early write did and brings
+// the copy back to main.
 
 #[test]
 fn peek_brings_the_commit_changed_deleted_new_and_binary_files_and_no_ignored_one() {
@@ -1321,7 +1321,7 @@ fn peek_at_puts_the_kept_commit_of_the_other_copy_in_place_of_its_head_and_looks
 }
 
 #[test]
-fn keep_saves_the_commit_and_the_half_done_file_under_refs_ahead_and_returns_the_copy_to_main() {
+fn keep_early_saves_the_commit_and_the_half_done_file_under_refs_early_and_returns_the_copy_to_main() {
     let t = Temp::new("keep");
     let main_repo = repo(&t, "main");
     let home = t.path("home");
@@ -1339,28 +1339,28 @@ fn keep_saves_the_commit_and_the_half_done_file_under_refs_ahead_and_returns_the
     add(&b, "b1.txt");
     commit(&b, "agent B");
     let peeked = hands.peek(Agent::A).unwrap();
-    // The work ahead: a commit of its own and a half done file.
-    write(&a, "ahead.txt", "ahead\n");
-    add(&a, "ahead.txt");
-    commit(&a, "the work ahead");
+    // The early write: a commit of its own and a half done file.
+    write(&a, "early.txt", "early\n");
+    add(&a, "early.txt");
+    commit(&a, "the early write");
     write(&a, "half.txt", "half\n");
-    let kept = hands.keep(Agent::A, 3, &peeked).unwrap();
+    let kept = hands.keep_early(Agent::A, 3, &peeked).unwrap();
     let kept = kept.expect("something was kept");
     assert_eq!(kept.start, peeked.start);
     assert_eq!(kept.commits, 2, "commits: {}", kept.commits);
     assert!(
-        kept.files.contains(&"ahead.txt".to_string()),
+        kept.files.contains(&"early.txt".to_string()),
         "files: {:?}",
         kept.files
     );
     assert!(kept.files.contains(&"half.txt".to_string()));
     // The ref holds the tip: the commit plus the half done file.
-    assert_eq!(git(&a, &["rev-parse", "refs/ahead/3"]).trim(), kept.tip);
-    let subjects = git(&a, &["log", "--format=%s", &format!("{}..refs/ahead/3", peeked.start)]);
-    assert!(subjects.contains("the work ahead"), "ref subjects: {subjects}");
+    assert_eq!(git(&a, &["rev-parse", "refs/early/3"]).trim(), kept.tip);
+    let subjects = git(&a, &["log", "--format=%s", &format!("{}..refs/early/3", peeked.start)]);
+    assert!(subjects.contains("the early write"), "ref subjects: {subjects}");
     assert!(subjects.contains("half done"), "ref subjects: {subjects}");
     assert_eq!(
-        git(&a, &["show", "refs/ahead/3:half.txt"]).trim(),
+        git(&a, &["show", "refs/early/3:half.txt"]).trim(),
         "half",
         "the half done file is in the ref"
     );
@@ -1400,13 +1400,13 @@ fn peek_error_after_the_checkout_returns_the_copy_to_main_clean() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 
-// Gap b: the work ahead can move branch main of its copy (git checkout main
-// and a commit); that work would enter the line. keep brings main back to
-// the commit it had before peek, whatever was done, and what was committed
-// stays saved under refs/ahead/<id>. Before the fix main stays moved and
-// this fails.
+// Gap b: the early write can move branch main of its copy (git checkout main
+// and a commit); that work would enter the line. keep_early brings main back
+// to the commit it had before peek, whatever was done, and what was
+// committed stays saved under refs/early/<id>. Before the fix main stays
+// moved and this fails.
 #[test]
-fn keep_brings_main_back_when_the_work_ahead_moved_it() {
+fn keep_early_brings_main_back_when_the_early_write_moved_it() {
     let t = Temp::new("keep-main");
     let main_repo = repo(&t, "main");
     let home = t.path("home");
@@ -1423,20 +1423,20 @@ fn keep_brings_main_back_when_the_work_ahead_moved_it() {
     commit(&b, "agent B");
     let peeked = hands.peek(Agent::A).unwrap();
     assert_eq!(peeked.main, c_a, "main had this commit before peek");
-    // The work ahead moves branch main of its copy and commits there.
+    // The early write moves branch main of its copy and commits there.
     git(&a, &["checkout", "-q", "main"]);
-    write(&a, "ahead.txt", "ahead\n");
-    add(&a, "ahead.txt");
+    write(&a, "early.txt", "early\n");
+    add(&a, "early.txt");
     let c_moved = commit(&a, "the moved main");
-    let kept = hands.keep(Agent::A, 7, &peeked).unwrap();
+    let kept = hands.keep_early(Agent::A, 7, &peeked).unwrap();
     assert!(kept.is_some(), "the moved commit is kept");
     // main is back at the commit it had before peek, and HEAD is on it.
     assert_eq!(git(&a, &["branch", "--show-current"]).trim(), "main");
     assert_eq!(git(&a, &["rev-parse", "main"]).trim(), c_a);
     assert_eq!(git(&a, &["rev-parse", "HEAD"]).trim(), c_a);
     assert!(git(&a, &["status", "--porcelain"]).trim().is_empty());
-    // What was committed is still saved under refs/ahead/<id>.
-    assert_eq!(git(&a, &["rev-parse", "refs/ahead/7"]).trim(), c_moved);
+    // What was committed is still saved under refs/early/<id>.
+    assert_eq!(git(&a, &["rev-parse", "refs/early/7"]).trim(), c_moved);
 }
 
 // Gap c: peek reads the second letter of git status, so a file the other
@@ -1473,7 +1473,7 @@ fn peek_brings_git_rm_and_git_mv_and_names_with_spaces_and_accents() {
 }
 
 #[test]
-fn keep_with_no_change_returns_none_and_returns_the_copy_to_main() {
+fn keep_early_with_no_change_returns_none_and_returns_the_copy_to_main() {
     let t = Temp::new("keep-none");
     let main_repo = repo(&t, "main");
     let home = t.path("home");
@@ -1490,7 +1490,7 @@ fn keep_with_no_change_returns_none_and_returns_the_copy_to_main() {
     commit(&b, "agent B");
     let start = hands.peek(Agent::A).unwrap();
     // No work was done: None, and the copy is back on main.
-    let kept = hands.keep(Agent::A, 0, &start).unwrap();
+    let kept = hands.keep_early(Agent::A, 0, &start).unwrap();
     assert!(kept.is_none(), "nothing was kept: {kept:?}");
     assert_eq!(git(&a, &["branch", "--show-current"]).trim(), "main");
     assert_eq!(git(&a, &["rev-parse", "HEAD"]).trim(), c_a);
@@ -1498,7 +1498,7 @@ fn keep_with_no_change_returns_none_and_returns_the_copy_to_main() {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(&a)
-        .args(["rev-parse", "--verify", "refs/ahead/0"])
+        .args(["rev-parse", "--verify", "refs/early/0"])
         .output()
         .unwrap();
     assert!(!out.status.success(), "a ref was saved for nothing");
