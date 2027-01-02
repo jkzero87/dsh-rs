@@ -675,6 +675,21 @@ pub(crate) fn strip_separator() -> Div {
     div().w_px().bg(theme::dock_cell_sep())
 }
 
+/// Tool call time piece 3: the time text of the session's current running
+/// tool call — the earliest running call, its start read from piece 1's
+/// state field (`started_at`) and its own time to `now_ms` (epoch
+/// milliseconds, [`crate::state::tool_time_text`]); `None` under 5 s, with
+/// no running call or no start.
+fn running_tool_time(state: &crate::state::ChatState, now_ms: u64) -> Option<String> {
+    let tool = state
+        .items
+        .iter()
+        .filter_map(|item| item.tool.as_ref())
+        .filter(|t| t.status == crate::state::ToolStatus::Running)
+        .min_by_key(|t| t.started_at.unwrap_or(u64::MAX))?;
+    crate::state::tool_time_text(tool, Some(now_ms))
+}
+
 impl ChatView {
 
     pub(crate) fn status_text(&self) -> String {
@@ -704,7 +719,20 @@ impl ChatView {
             self.active_chat()
                 .map(|chat| match chat.state.status {
                     Status::Compacting => "compacting".to_string(),
-                    Status::Running => "running".to_string(),
+                    // Tool call time piece 3: while the session's current
+                    // tool call runs 5 s or more, "running" carries the
+                    // call's own time ("running 34 s", "running 1m 05s"
+                    // from one minute); under 5 s it stays "running".
+                    Status::Running => {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        match running_tool_time(&chat.state, now_ms) {
+                            Some(time) => format!("running {time}"),
+                            None => "running".to_string(),
+                        }
+                    }
                     Status::Idle => "idle".to_string(),
                 })
                 .unwrap_or_else(|| "idle".to_string())
@@ -1072,6 +1100,13 @@ impl ChatView {
                 .filter(|chat| pair_state::pair_dock_shown(&chat.state))
                 .map(|chat| {
                     let now = Instant::now();
+                    // Tool call time piece 3: the current epoch
+                    // milliseconds — the rows' "tool" word carries the
+                    // running call's own time to it.
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
                     let rows = if chat.state.pair_open.is_empty() && !chat.state.turn_running() {
                         // After the end (the memory kept, the clocks
                         // cleared): the frozen "done" rows.
@@ -1079,7 +1114,7 @@ impl ChatView {
                     } else {
                         // A step runs, or the turn sits between two
                         // steps: the live rows, "waits" with none.
-                        pair_state::open_pair_rows(&mut chat.state, now)
+                        pair_state::open_pair_rows(&mut chat.state, now, now_ms)
                     };
                     let tasks = pair_state::pair_task_count(&chat.state);
                     // The 2026-12-30 task: the running join's time — while

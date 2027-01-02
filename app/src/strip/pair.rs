@@ -311,7 +311,7 @@ fn pair_now_agent_block(
 ) -> impl IntoElement {
     let (needle_a, needle_b) = theme::pair_needle_colors();
     let letter_color = if row.agent == "B" { needle_b } else { needle_a };
-    let word_color = match row.now_word {
+    let word_color = match row.now_word.as_str() {
         "asks you" => theme::nn_amber(),
         // "waits" between two steps, "done" after the turn ended —
         // both muted.
@@ -396,7 +396,7 @@ fn pair_now_agent_block(
                         .text_size(px(18.))
                         .line_height(px(22.))
                         .text_color(word_color)
-                        .child(row.now_word),
+                        .child(row.now_word.clone()),
                 )
                 .child(
                     div()

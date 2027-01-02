@@ -287,7 +287,7 @@ fn ended_rows_read_done_the_frozen_sum_and_the_last_average() {
     }
     // The dock draws while the steps run: the clocks and the memory
     // fill (A's bar from its step; B has none to remember).
-    let rows = open_pair_rows(&mut st, Instant::now());
+    let rows = open_pair_rows(&mut st, Instant::now(), 0);
     assert_eq!(rows.len(), 2);
     // The steps end: A's write 700, A's fix 800-1100, B's review
     // 1000, B's join 1200-1400.
@@ -394,7 +394,7 @@ fn the_second_two_agent_turn_shows_only_its_own_time_and_average() {
     // of its own: 2000 tokens over 4 s — the average 500, and only
     // turn 2's step joins it: no parts or percent from turn 1.
     st.agent_step_mut(3).unwrap().inner.note_rate(2000, Duration::from_secs(4));
-    let rows = open_pair_rows(&mut st, Instant::now());
+    let rows = open_pair_rows(&mut st, Instant::now(), 0);
     assert_eq!(rows.len(), 2);
     assert_eq!(agent_avg_rate(&st, "A"), Some(500));
     assert_eq!(rows[0].avg, Some(500));
@@ -416,7 +416,7 @@ fn the_second_two_agent_turn_shows_only_its_own_time_and_average() {
         a.inner.context_parts = Some(parts2);
         a.inner.context_tokens = Some(400);
     }
-    let rows = open_pair_rows(&mut st, Instant::now());
+    let rows = open_pair_rows(&mut st, Instant::now(), 0);
     assert_eq!(rows[0].parts, Some(parts2));
     assert_eq!(rows[0].percent, Some(40));
     st.apply(AppMsg::Event(pair_step(2100, "A", 0, "one", "write", false)));
@@ -1254,6 +1254,41 @@ fn the_running_tool_call_makes_the_agent_tool() {
     st.apply(AppMsg::Event(pair_event(300, "A", Some(0), tool_call("c1", "read", 1))));
     let now = Instant::now();
     assert_eq!(agent_now_word(&st, "A", now), "tool");
+}
+
+/// Tool call time piece 3: the dock's word carries the running call's own
+/// time — the call started at its event time (1000), `now_ms` fixed.
+#[test]
+fn the_dock_word_carries_the_running_tool_call_time() {
+    let mut st = ChatState::new("/work");
+    st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+    st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+    st.apply(AppMsg::Event(pair_event(300, "A", Some(0), tool_call("c1", "read", 1))));
+    let now = Instant::now();
+    // 34 s over: "tool 34 s". B has no step: it waits, word unchanged.
+    let rows = open_pair_rows(&mut st, now, 35_000);
+    assert_eq!(rows[0].now_word, "tool 34 s");
+    assert_eq!(rows[1].now_word, "waits");
+    // From one minute: "tool 1m 05s".
+    let rows = open_pair_rows(&mut st, now, 66_000);
+    assert_eq!(rows[0].now_word, "tool 1m 05s");
+}
+
+/// Tool call time piece 3: under 5 s the word stays "tool"; at exactly
+/// 5 s it shows.
+#[test]
+fn the_dock_word_stays_tool_under_five_seconds() {
+    let mut st = ChatState::new("/work");
+    st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+    st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+    st.apply(AppMsg::Event(pair_event(300, "A", Some(0), tool_call("c1", "read", 1))));
+    let now = Instant::now();
+    // 4 999 ms over: no time, the word stays "tool".
+    let rows = open_pair_rows(&mut st, now, 5_999);
+    assert_eq!(rows[0].now_word, "tool");
+    // Exactly 5 s: "tool 5 s".
+    let rows = open_pair_rows(&mut st, now, 6_000);
+    assert_eq!(rows[0].now_word, "tool 5 s");
 }
 
 #[test]

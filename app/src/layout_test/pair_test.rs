@@ -649,6 +649,23 @@ async fn two_agent_dock_zones_stay_inside_their_cells_with_longest_texts(
                 {
                     let state = view.active_state_mut().unwrap();
                     feed_two_running_agent_steps(state);
+                    // Tool call time piece 3: B's word carries its running
+                    // tool call's own time — the fixture's call time
+                    // (1000, 1970) would give an absurd word, so the call
+                    // starts 30 s before now: "tool 30 s".
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let tool = state
+                        .agent_step_mut(1)
+                        .unwrap()
+                        .inner
+                        .items
+                        .iter_mut()
+                        .find_map(|item| item.tool.as_mut())
+                        .expect("B's step carries the tool row");
+                    tool.started_at = Some(now_ms.saturating_sub(30_000));
                     // A pending approval of A — the longest word, "asks you".
                     // The approval/request frame puts its card in the main
                     // list, not in the step's inner session.

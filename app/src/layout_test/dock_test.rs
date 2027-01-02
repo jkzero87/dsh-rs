@@ -1584,6 +1584,100 @@ async fn no_dock_text_is_cut_at_1000px(cx: &mut TestAppContext) {
     );
 }
 
+/// Tool call time piece 3: the dock's word carries the running tool call's
+/// own time — "tool 34 s" — at 1000 px: the word cell fits inside its
+/// block, does not overlap the time at its right, and the whole string
+/// draws — the word div is never cut.
+#[gpui_kit::test]
+async fn the_dock_word_with_the_tool_time_fits_at_1000px(cx: &mut TestAppContext) {
+    const W: f32 = 1000.;
+    const H: f32 = 700.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            {
+                let state = view.active_state_mut().unwrap();
+                feed_two_running_agent_steps(state);
+                // A's running tool call started 34 s before now — the
+                // word carries "34 s". The fixture's call time is 1970;
+                // the real now would give an absurd word.
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let tool = state
+                    .agent_step_mut(0)
+                    .unwrap()
+                    .inner
+                    .items
+                    .iter_mut()
+                    .find_map(|item| item.tool.as_mut())
+                    .expect("A's step carries the tool row");
+                tool.started_at = Some(now_ms.saturating_sub(34_000));
+            }
+            seed_agent_text_states(&mut view, cx);
+            view.scroller.update(cx, |s, cx| s.append(2, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let get = |name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+    let block = get("cell-speed-now-a-block");
+    let word = get("cell-speed-now-a-word");
+    let time = get("cell-speed-now-a-time");
+    // The word inside its block, no overlap with the time at the right.
+    assert!(
+        f32::from(word.origin.x) >= f32::from(block.origin.x)
+            && f32::from(word.origin.x) + f32::from(word.size.width)
+                <= f32::from(block.origin.x) + f32::from(block.size.width),
+        "the word is not inside its block: {word:?} vs {block:?}"
+    );
+    assert!(
+        f32::from(word.origin.x) + f32::from(word.size.width)
+            <= f32::from(time.origin.x) + 0.5,
+        "the word overlaps its time: {word:?} vs {time:?}"
+    );
+    // No text cut: the word div draws the whole string, at least as wide
+    // as the measured "tool 34 s" in the window's font.
+    let ts = TextSystem::new(gpui_kit::platform::current_platform(true).text_system());
+    register_embedded_fonts(&ts).expect("the embedded fonts must register");
+    let mut f = font(DOSSIS_FAMILY);
+    f.weight = FontWeight::MEDIUM;
+    let id = ts.resolve_font(&f);
+    let mut w = 0.;
+    for ch in "tool 34 s".chars() {
+        let adv = ts
+            .advance(id, px(18.), ch)
+            .unwrap_or_else(|e| panic!("cannot measure {ch:?}: {e}"));
+        w += f32::from(adv.width);
+    }
+    assert!(
+        f32::from(word.size.width) + 1. >= w,
+        "the word cell cuts the text: {:.1} px of cell for {:.1} px of \"tool 34 s\"",
+        f32::from(word.size.width),
+        w
+    );
+    println!(
+        "1000 px dock word: {} px of cell for \"tool 34 s\" ({} px measured)",
+        f32::from(word.size.width),
+        w
+    );
+}
+
 /// The 2026-12-24 task, new dock step 1/3: the CONTEXT cell's stacked bar
 /// at 1700 px — the engine's count of what fills the context (46K of 131K,
 /// summarizing at 107520). The SPEED cell is the 400 px cell at the right

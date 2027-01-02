@@ -120,6 +120,35 @@ pub fn agent_now_word(state: &ChatState, agent: &str, now: Instant) -> &'static 
     "reads"
 }
 
+/// Tool call time piece 3: the row's word with the running tool call's own
+/// time. Only the "tool" word carries it: the earliest running call of the
+/// agent's step, its start from piece 1's state field (`started_at`) to
+/// `now_ms` (epoch milliseconds) through [`crate::state::tool_time_text`] —
+/// "tool 34 s", from one minute "tool 1m 05s"; under 5 s (or no start) the
+/// word stays "tool". Every other word is unchanged.
+pub(super) fn agent_now_word_with_tool_time(
+    state: &ChatState,
+    agent: &str,
+    word: &'static str,
+    now_ms: u64,
+) -> String {
+    if word != "tool" {
+        return word.to_string();
+    }
+    let tool = super::current_agent_step(state, agent).and_then(|(_, step)| {
+        step.inner
+            .items
+            .iter()
+            .filter_map(|item| item.tool.as_ref())
+            .filter(|t| t.status == ToolStatus::Running)
+            .min_by_key(|t| t.started_at.unwrap_or(u64::MAX))
+    });
+    match tool.and_then(|t| crate::state::tool_time_text(t, Some(now_ms))) {
+        Some(time) => format!("tool {time}"),
+        None => word.to_string(),
+    }
+}
+
 /// The now-word clock of one agent: the word it shows and the instant the
 /// shown duration started. A word that comes back within one second after
 /// it was left takes its old start back, so the number never flickers over
@@ -196,7 +225,11 @@ pub struct PairContextMemory {
 /// tokens, live tok/s).
 pub struct PairAgentRow {
     pub agent: String,
-    pub now_word: &'static str,
+    /// Tool call time piece 3: the word of what the agent does now, a
+    /// `String` so the "tool" word can carry the running call's own time
+    /// ("tool 34 s"). The clock keeps the plain word — [`agent_now_word`] —
+    /// so its elapsed never restarts on the ticking figures.
+    pub now_word: String,
     pub now_elapsed: Duration,
     pub avg: Option<u32>,
     pub parts: Option<ContextParts>,
@@ -254,7 +287,15 @@ pub fn pair_dock_shown(state: &ChatState) -> bool {
 /// of the turn (the clocks non-empty — an agent with no current step
 /// reads "waits" as today, its bar and percent from the memory, its cache
 /// and steps a dash). With neither an open step nor a clock, an empty vec.
-pub fn open_pair_rows(state: &mut ChatState, now: Instant) -> Vec<PairAgentRow> {
+///
+/// Tool call time piece 3: `now_ms` is the current epoch milliseconds — the
+/// row's "tool" word carries the running call's own time from `started_at`
+/// to it ([`agent_now_word_with_tool_time`]); the clocks keep the plain word.
+pub fn open_pair_rows(
+    state: &mut ChatState,
+    now: Instant,
+    now_ms: u64,
+) -> Vec<PairAgentRow> {
     if state.pair_open.is_empty() {
         // Between two steps of the turn: no agent works, every agent
         // reads "waits" as today, with its last bar and percent from the
@@ -292,9 +333,12 @@ pub fn open_pair_rows(state: &mut ChatState, now: Instant) -> Vec<PairAgentRow> 
                 };
                 // Computed before `agent` moves into the row.
                 let avg = agent_avg_rate(state, &agent);
+                // The row's word: the plain word with the tool's own time
+                // when the word is "tool" (piece 3).
+                let now_word = agent_now_word_with_tool_time(state, &agent, word, now_ms);
                 PairAgentRow {
                     agent,
-                    now_word: word,
+                    now_word,
                     now_elapsed: elapsed,
                     avg,
                     parts,
@@ -353,9 +397,12 @@ pub fn open_pair_rows(state: &mut ChatState, now: Instant) -> Vec<PairAgentRow> 
             };
             // Computed before `agent` moves into the row.
             let avg = agent_avg_rate(state, &agent);
+            // The row's word: the plain word with the tool's own time
+            // when the word is "tool" (piece 3).
+            let now_word = agent_now_word_with_tool_time(state, &agent, word, now_ms);
             PairAgentRow {
                 agent,
-                now_word: word,
+                now_word,
                 now_elapsed: elapsed,
                 avg,
                 parts,
@@ -410,7 +457,7 @@ pub fn ended_pair_rows(state: &ChatState) -> Vec<PairAgentRow> {
             let avg = agent_avg_rate(state, &agent);
             PairAgentRow {
                 agent,
-                now_word: "done",
+                now_word: "done".to_string(),
                 now_elapsed: Duration::from_millis(elapsed_ms),
                 avg,
                 parts,
