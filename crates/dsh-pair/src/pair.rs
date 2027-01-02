@@ -79,17 +79,15 @@ use crate::{Agent, Board, Join, Order, State, Task};
 /// them with the lock released. The Ok value of a write or a fix is the
 /// agent's answer text for that step, empty when there is none.
 pub trait Worker: Sync {
-    /// Writes the task in the agent's copy. The loop calls it with `ahead`
-    /// None always.
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, ahead: Option<&Kept>)
-        -> Result<String, String>;
+    /// Writes the task in the agent's copy.
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String>;
 
     /// Writes the task early: the agent begins the piece on top of the
     /// unfinished work of the other agent. `base` are the pieces the piece
     /// is built on, in the order the plan gives them. The default body is
-    /// the write with `ahead` None.
+    /// the plain write.
     fn write_early(&self, agent: Agent, copy: &Path, task: &Task, _base: &[usize]) -> Result<String, String> {
-        self.write(agent, copy, task, None)
+        self.write(agent, copy, task)
     }
 
     /// Reviews the diff of the task in the agent's copy. None is clean;
@@ -1323,7 +1321,7 @@ fn write_or_fix(
     let copy = hands.copy(agent);
     let written = match report {
         Some(report) => worker.fix(agent, &copy, task, report),
-        None => worker.write(agent, &copy, task, None),
+        None => worker.write(agent, &copy, task),
     };
     let answer = match written {
         Ok(answer) => answer,

@@ -162,7 +162,7 @@ impl Script {
 }
 
 impl Worker for Script {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         if self.take_fail(task.id) {
             return Err("scripted failure".into());
         }
@@ -539,7 +539,7 @@ struct NoCommitWorker {
 }
 
 impl Worker for NoCommitWorker {
-    fn write(&self, _agent: Agent, _copy: &Path, _task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, _agent: Agent, _copy: &Path, _task: &Task) -> Result<String, String> {
         Ok(self.answer.clone())
     }
 
@@ -678,7 +678,7 @@ struct MiddleNoCommit {
 }
 
 impl Worker for MiddleNoCommit {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         self.calls.lock().unwrap()[task.id] += 1;
         if task.id == 1 {
             return Ok(self.answer.clone());
@@ -756,7 +756,7 @@ fn a_middle_piece_with_nothing_to_change_closes_and_the_pieces_that_need_it_join
 struct UncommittedWorker;
 
 impl Worker for UncommittedWorker {
-    fn write(&self, _agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, _agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         std::fs::write(copy.join(&task.files[0]), format!("{} draft\n", task.id)).unwrap();
         Ok(String::new())
     }
@@ -852,7 +852,7 @@ struct JoinWindow {
 }
 
 impl Worker for JoinWindow {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         if task.id == 1 {
             let first = self.first.lock().unwrap().is_none();
             if first {
@@ -945,7 +945,7 @@ fn a_join_of_an_approved_task_does_not_wait_for_the_workers_next_task() {
 struct TwoCommitWorker;
 
 impl Worker for TwoCommitWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -1011,7 +1011,7 @@ struct NoteWorker {
 }
 
 impl Worker for NoteWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -1118,7 +1118,7 @@ struct SleepyWorker {
 }
 
 impl Worker for SleepyWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         let nap = if agent == Agent::A {
             self.slow
         } else {
@@ -1229,7 +1229,7 @@ struct NapPerTask {
 }
 
 impl Worker for NapPerTask {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         std::thread::sleep(self.naps[task.id]);
         append(
             copy,
@@ -1322,7 +1322,7 @@ struct HeldJoin {
 }
 
 impl Worker for HeldJoin {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         if task.id == 1 {
             // The join of piece 1 has started: the agent is writing piece 2
             // while the join runs its check.
@@ -1444,7 +1444,7 @@ struct FixNothing {
 }
 
 impl Worker for FixNothing {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -1544,7 +1544,7 @@ struct SetAsideWorker {
 }
 
 impl Worker for SetAsideWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         if task.id == 1 && !self.stuck.wait(Duration::from_secs(60)) {
             return Err("the second join of task 0 did not end in time".into());
         }
@@ -1742,7 +1742,7 @@ struct OneJoinWorker {
 }
 
 impl Worker for OneJoinWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         if task.id == 1 && !self.write1.wait(Duration::from_secs(60)) {
             return Err("the write of task 0 did not end in time".into());
         }
@@ -1870,7 +1870,7 @@ struct IdleWait {
 }
 
 impl Worker for IdleWait {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         if task.id == 2 && !self.join_end.wait(Duration::from_secs(60)) {
             return Err("the join of task 0 did not end in time".into());
         }
@@ -1940,7 +1940,7 @@ struct NeedsNow {
 }
 
 impl Worker for NeedsNow {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         if task.id == 2 && !self.join_end.wait(Duration::from_secs(60)) {
             return Err("the join of task 0 did not end in time".into());
         }
@@ -2011,7 +2011,7 @@ struct BadPiece {
 }
 
 impl Worker for BadPiece {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -2108,7 +2108,7 @@ struct RedAlone {
 }
 
 impl Worker for RedAlone {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         if task.id == 3 && !self.gate.wait(Duration::from_secs(60)) {
             return Err("the write of task 2 did not end in time".into());
         }
@@ -2215,7 +2215,7 @@ struct NoShorter {
 }
 
 impl Worker for NoShorter {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         if task.id == 2 && !self.gate.wait(Duration::from_secs(60)) {
             return Err("the write of task 1 did not end in time".into());
         }
@@ -2331,7 +2331,7 @@ struct OneEach {
 }
 
 impl Worker for OneEach {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         if task.id == 1 && !self.g0.wait(Duration::from_secs(20)) {
             return Err("the write of task 0 did not end in time".into());
         }
@@ -2468,7 +2468,7 @@ struct ProvesPair {
 }
 
 impl Worker for ProvesPair {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -2571,7 +2571,7 @@ struct BusyLine {
 }
 
 impl Worker for BusyLine {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         if task.id == 1 && !self.write0_end.wait(Duration::from_secs(20)) {
             return Err("the write of task 0 did not end in time".into());
         }
@@ -2683,37 +2683,12 @@ fn shared_three() -> Board {
 // other; the piece is Writing with this writer, as any write, and it is
 // never cut. These tests use real git copies and events, never time.
 
-/// The worker of the early-write tests: it writes early, and each write
-/// appends one line "{id} line" to the piece's first file — the same text
-/// whatever the agent, so a run with early writes can be compared with a run
-/// without them.
-struct EarlyLine;
-
-impl Worker for EarlyLine {
-    fn writes_early(&self) -> bool {
-        true
-    }
-
-    fn write(&self, _agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
-        append(copy, &task.files[0], &format!("{} line\n", task.id));
-        Ok(String::new())
-    }
-
-    fn review(&self, _agent: Agent, _copy: &Path, _task: &Task, _diff: &str) -> Result<Option<String>, String> {
-        Ok(None)
-    }
-
-    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
-        Ok(String::new())
-    }
-}
-
 /// The worker of the run without early writes: the same line, but no early
 /// write — the plain baseline to compare against.
 struct PlainLine;
 
 impl Worker for PlainLine {
-    fn write(&self, _agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, _agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         append(copy, &task.files[0], &format!("{} line\n", task.id));
         Ok(String::new())
     }
@@ -2742,7 +2717,7 @@ impl Worker for EarlyGated {
         true
     }
 
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         self.calls.lock().unwrap().push((agent, task.id));
         if task.id == 0 {
             // The writer of the first piece: stage "0 line" as the other's
@@ -2836,7 +2811,7 @@ impl Worker for EarlyDraft {
         true
     }
 
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         if task.id == 0 {
             // The writer of the first piece: write "0 line" and leave
             // draft.txt uncommitted, open the gate so the free agent peeks.
@@ -2917,7 +2892,7 @@ impl Worker for ConflictSettle {
         true
     }
 
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         match task.id {
             1 => {
                 // The free agent's early write: create shared.txt "one" on
@@ -3048,7 +3023,7 @@ impl Worker for StuckBase {
         true
     }
 
-    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         append(copy, &task.files[0], &format!("{} line\n", task.id));
         Ok(String::new())
     }
@@ -3123,7 +3098,7 @@ impl Worker for ChainEarly {
         true
     }
 
-    fn write(&self, _agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, _agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         let limit = Duration::from_secs(20);
         if task.id == 0 && !self.write1_started.wait(limit) {
             return Err("the write of piece 1 never started".into());
@@ -3256,7 +3231,7 @@ impl Worker for FreeAgent {
         true
     }
 
-    fn write(&self, _agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+    fn write(&self, _agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         if task.id == 0 && !self.one_written.wait(Duration::from_secs(20)) {
             return Err("the write of piece 1 never ended".into());
         }

@@ -1574,13 +1574,7 @@ impl ServeWorker {
 }
 
 impl Worker for ServeWorker {
-    fn write(
-        &self,
-        agent: Agent,
-        copy: &Path,
-        task: &crate::Task,
-        _ahead: Option<&Kept>,
-    ) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &crate::Task) -> Result<String, String> {
         // Before the step: the task is taken with its files, and the head
         // of the copy is kept for the changes since it.
         self.with_states(|states| states.take(agent, task.id, &task.files));
