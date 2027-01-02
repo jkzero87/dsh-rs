@@ -1379,6 +1379,7 @@ fn the_final_text_lists_a_check_that_never_ran_as_not_needed() {
         fixes: 0,
         times: [None, None],
         pieces: vec![],
+        ahead: vec![],
         checks: vec![
             dsh_pair::pair::CheckEnd::NotNeeded,
             dsh_pair::pair::CheckEnd::Passed,
@@ -1448,6 +1449,7 @@ fn the_build_lines_go_after_the_checks_line() {
         fixes: 0,
         times: [None, None],
         pieces: vec![],
+        ahead: vec![],
         checks: vec![],
         set_aside: vec![],
         stopped: None,
@@ -1511,6 +1513,7 @@ fn the_final_text_lists_the_pieces_longest_first_after_the_work_line() {
             }),
             None,
         ],
+        ahead: vec![],
         checks: vec![],
         set_aside: vec![],
         stopped: None,

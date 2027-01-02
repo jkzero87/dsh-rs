@@ -44,6 +44,7 @@
 //! only when nothing else can start.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -71,6 +72,21 @@ pub trait Worker: Sync {
     /// Fixes the task in the agent's copy, from the report a review or a
     /// join left.
     fn fix(&self, agent: Agent, copy: &Path, task: &Task, report: &str) -> Result<String, String>;
+
+    /// True when the agent can work ahead on the piece the other agent is
+    /// writing while it has no order of its own.
+    fn works_ahead(&self) -> bool {
+        false
+    }
+
+    /// Works ahead on `task`, the piece the other agent is writing, while
+    /// this agent waits. `stop` is set as soon as the wait ends: this agent
+    /// gets an order, the run ends or stops, or the other agent is no longer
+    /// writing that piece. Return soon after `stop` is set. Some(text) is
+    /// what was done ahead; None is nothing.
+    fn ahead(&self, _agent: Agent, _task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 /// What a step is.
@@ -113,6 +129,34 @@ pub struct Event {
     pub joined: Vec<usize>,
 }
 
+/// How one call of [`Worker::ahead`] ended.
+#[derive(Debug, Clone)]
+pub enum AheadEnd {
+    /// The call returned Some(text) before stop was set.
+    Ready(Option<String>),
+    /// Stop was set before the call returned; Some(text) keeps its text,
+    /// because a half-done thing can still be useful.
+    Cut(Option<String>),
+    /// The call returned None before stop was set.
+    Nothing,
+    /// The call returned Err.
+    Failed(String),
+}
+
+/// One call of [`Worker::ahead`]: the agent, the id of the piece it worked
+/// ahead on, the seconds it took, and how it ended.
+#[derive(Debug, Clone)]
+pub struct AheadRecord {
+    /// The agent that worked ahead.
+    pub agent: Agent,
+    /// The id of the piece it worked ahead on.
+    pub id: usize,
+    /// The seconds the call took.
+    pub seconds: f64,
+    /// How the call ended.
+    pub end: AheadEnd,
+}
+
 /// What the run ends with: the board, how many joins, reviews and fixes
 /// ran, the time of each agent, what each check ended with, and the reason
 /// when the run stopped.
@@ -134,6 +178,9 @@ pub struct Summary {
     /// the task and the seconds of its write, review and fix steps. None
     /// for a task that never started.
     pub pieces: Vec<Option<PieceTime>>,
+    /// One record for each call of [`Worker::ahead`], in the order the calls
+    /// ended. Empty when no agent works ahead.
+    pub ahead: Vec<AheadRecord>,
     /// What each check of the run ended with, in the order pair::run got
     /// them: the state of its last run in a join — passed or failed — or,
     /// when no join ever ran it, not needed. A check that passed at the
@@ -199,6 +246,9 @@ struct Shared {
     /// agent was writing another piece or its line had more entries; 0 when
     /// no count is held.
     held: [usize; 2],
+    /// Per agent: the id of the piece it has worked ahead on already; None
+    /// when it has not. Working ahead happens once per piece.
+    ahead_done: [Option<usize>; 2],
     /// Per task: how many times its worker failed.
     fails: Vec<usize>,
     /// Per task: the report a fix starts from, left by a review or a join.
@@ -229,6 +279,7 @@ impl Shared {
             busy: [false, false],
             writing: [false, false],
             held: [0, 0],
+            ahead_done: [None, None],
             fails: vec![0; n],
             reports: vec![None; n],
             running: 0,
@@ -283,6 +334,12 @@ enum Step {
         commits: usize,
         /// The tip the reviewer's copy started from, for a reset.
         own_tip: Option<String>,
+    },
+    /// Work ahead on the piece the other agent is writing. Not a step: it
+    /// counts in nothing and never holds a join.
+    Ahead {
+        id: usize,
+        task: Task,
     },
 }
 
@@ -464,15 +521,19 @@ pub fn run(
             on_event(event);
         }
     };
+    // The records of the work-ahead calls, one per call, in the order the
+    // calls ended.
+    let ahead = Mutex::new(Vec::new());
     thread::scope(|s| {
-        s.spawn(|| agent_thread(Agent::A, hands, worker, &lock, &cv, &record));
-        s.spawn(|| agent_thread(Agent::B, hands, worker, &lock, &cv, &record));
+        s.spawn(|| agent_thread(Agent::A, hands, worker, &lock, &cv, &record, &ahead));
+        s.spawn(|| agent_thread(Agent::B, hands, worker, &lock, &cv, &record, &ahead));
         s.spawn(|| join_thread(hands, checks, limit, &lock, &cv, &record));
     });
     let (times, pieces) = {
         let timer = timer.lock().unwrap();
         (timer.finish(), timer.pieces())
     };
+    let ahead = ahead.into_inner().expect("no thread is left to push a record");
     // The scope joined all threads: the lock is free and no thread holds it.
     let Shared {
         board,
@@ -508,6 +569,7 @@ pub fn run(
         fixes,
         times,
         pieces,
+        ahead,
         checks,
         set_aside,
         stopped: stop,
@@ -537,6 +599,35 @@ fn held_wait(agent: Agent, st: &Shared) -> bool {
             .unwrap_or(false)
 }
 
+/// The piece the other agent is writing now that this agent has not worked
+/// ahead on yet, when this agent can work ahead and has no order of its own;
+/// None otherwise. Working ahead is once per piece.
+fn ahead_piece(st: &Shared, agent: Agent, worker: &dyn Worker) -> Option<usize> {
+    if !worker.works_ahead() || st.board.next(agent) != Order::Wait {
+        return None;
+    }
+    let other = agent.other();
+    if !st.writing[other.index()] {
+        return None;
+    }
+    (0..st.board.len()).find(|&t| {
+        st.board.state(t) == State::Writing
+            && st.board.writer(t) == Some(other)
+            && st.ahead_done[agent.index()] != Some(t)
+    })
+}
+
+/// True when the work-ahead wait on piece `id` ends: the run stopped or is
+/// over, this agent got an order, or the other agent no longer writes that
+/// piece.
+fn stop_ahead(st: &Shared, agent: Agent, other: Agent, id: usize) -> bool {
+    st.stop.is_some()
+        || st.over()
+        || st.board.next(agent) != Order::Wait
+        || st.board.state(id) != State::Writing
+        || st.board.writer(id) != Some(other)
+}
+
 /// One agent thread: orders from the board, work from the worker.
 fn agent_thread<E>(
     agent: Agent,
@@ -545,6 +636,7 @@ fn agent_thread<E>(
     lock: &Mutex<Shared>,
     cv: &Condvar,
     on_event: &E,
+    ahead: &Mutex<Vec<AheadRecord>>,
 ) where
     E: Fn(&Event) + Sync,
 {
@@ -560,11 +652,25 @@ fn agent_thread<E>(
                 }
                 match st.board.next(agent) {
                     Order::Wait => {
+                        // This agent can work ahead on the piece the other
+                        // agent is writing: take it and work ahead, once per
+                        // piece.
+                        if let Some(id) = ahead_piece(&st, agent, worker) {
+                            st.ahead_done[agent.index()] = Some(id);
+                            break Step::Ahead {
+                                id,
+                                task: st.board.task(id).clone(),
+                            };
+                        }
+                        // Otherwise wait as today, and wake to work ahead as
+                        // soon as the other agent starts writing a piece this
+                        // agent has not worked ahead on.
                         st = cv
                             .wait_while(st, |st| {
                                 st.stop.is_none()
                                     && !st.over()
                                     && st.board.next(agent) == Order::Wait
+                                    && ahead_piece(st, agent, worker).is_none()
                             })
                             .expect("a thread panicked while holding the lock");
                     }
@@ -820,6 +926,58 @@ fn agent_thread<E>(
                     joined: Vec::new(),
                 });
                 cv.notify_all();
+            }
+            Step::Ahead { id, task } => {
+                // Work ahead with the lock released. A scoped watcher sets
+                // stop as soon as the wait ends — this agent gets an order,
+                // the run ends or stops, or the other agent stops writing the
+                // piece — by waiting on the condvar, never polling or
+                // sleeping. ahead returns soon after stop is set; then it
+                // sees finished and the scope ends. Working ahead counts in
+                // nothing and never holds a join.
+                let other = agent.other();
+                let stop = Arc::new(AtomicBool::new(false));
+                let finished = Arc::new(AtomicBool::new(false));
+                thread::scope(|s| {
+                    let stop_w = Arc::clone(&stop);
+                    let finished_w = Arc::clone(&finished);
+                    s.spawn(move || {
+                        let mut st = lock.lock().unwrap();
+                        loop {
+                            if finished_w.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            if stop_ahead(&st, agent, other, id) {
+                                stop_w.store(true, Ordering::SeqCst);
+                                return;
+                            }
+                            st = cv.wait(st).unwrap();
+                        }
+                    });
+                    let started = Instant::now();
+                    let result = worker.ahead(agent, &task, &stop);
+                    let seconds = started.elapsed().as_secs_f64();
+                    finished.store(true, Ordering::SeqCst);
+                    cv.notify_all();
+                    let end = match result {
+                        Ok(text) => {
+                            if stop.load(Ordering::SeqCst) {
+                                AheadEnd::Cut(text)
+                            } else if text.is_some() {
+                                AheadEnd::Ready(text)
+                            } else {
+                                AheadEnd::Nothing
+                            }
+                        }
+                        Err(why) => AheadEnd::Failed(why),
+                    };
+                    ahead.lock().unwrap().push(AheadRecord {
+                        agent,
+                        id,
+                        seconds,
+                        end,
+                    });
+                });
             }
         }
     }

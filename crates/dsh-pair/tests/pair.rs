@@ -3,9 +3,10 @@
 //! fault, a check that fails once, and a worker that fails twice.
 
 use dsh_pair::hands::{Check, Hands};
-use dsh_pair::pair::{CheckEnd, Event, Summary, What, Worker, run};
+use dsh_pair::pair::{AheadEnd, CheckEnd, Event, Summary, What, Worker, run};
 use dsh_pair::{Agent, Board, State, Task};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -458,6 +459,7 @@ fn the_final_text_says_passed_with_the_count_of_before_failures() {
         fixes: 0,
         times: [None, None],
         pieces: vec![],
+        ahead: vec![],
         checks: vec![
             CheckEnd::PassedAfterFail(1),
             CheckEnd::PassedAfterFail(2),
@@ -2488,4 +2490,406 @@ fn a_busy_agent_older_piece_does_not_block_the_other_line_s_piece_from_joining()
     assert!(read(&main_repo.join("b.txt")).contains("1 written"));
     assert!(read(&main_repo.join("c.txt")).contains("2 written"));
     assert!(read(&main_repo.join("b.txt")).contains("fixed"));
+}
+
+// The work ahead: an agent with no piece works on the piece the other agent
+// is writing while it waits. The moment of it — when it starts and when it
+// is cut. No real agent uses it yet, so every run behaves as before.
+
+/// The worker of the one-piece test: the free agent works ahead on the piece
+/// the other writes. The write waits for the work-ahead to end, so the
+/// work-ahead returns before the cut and ends Ready.
+struct AheadDone {
+    ahead_done: Arc<Gate>,
+    calls: Mutex<Vec<(Agent, usize)>>,
+}
+
+impl Worker for AheadDone {
+    fn works_ahead(&self) -> bool {
+        true
+    }
+
+    fn ahead(&self, agent: Agent, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
+        self.calls.lock().unwrap().push((agent, task.id));
+        self.ahead_done.open();
+        Ok(Some("ahead text".into()))
+    }
+
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        if !self.ahead_done.wait(Duration::from_secs(60)) {
+            return Err("the work-ahead did not end in time".into());
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn the_free_agent_works_ahead_on_the_one_piece_and_the_run_ends_done() {
+    let t = Temp::new("ahead-one");
+    let (main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    let ahead_done = Arc::new(Gate::new());
+    let worker = AheadDone {
+        ahead_done: Arc::clone(&ahead_done),
+        calls: Mutex::new(Vec::new()),
+    };
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        &[],
+        Duration::from_secs(60),
+        |_| {},
+    )
+    .unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    // The free agent worked ahead on the piece once, before the cut.
+    let calls = worker.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "ahead calls: {calls:?}");
+    assert_eq!(calls[0].1, 0, "the ahead piece id");
+    let writer = summary.board.writer(0).expect("task 0 has a writer");
+    assert_eq!(calls[0].0, writer.other(), "the free agent worked ahead");
+    assert_eq!(summary.ahead.len(), 1, "ahead records");
+    assert_eq!(summary.ahead[0].id, 0);
+    assert_eq!(summary.ahead[0].agent, writer.other());
+    match &summary.ahead[0].end {
+        AheadEnd::Ready(Some(text)) => assert_eq!(text, "ahead text"),
+        other => panic!("the ahead ended {other:?}"),
+    }
+    // The board is the same as without the work ahead: the piece is in main.
+    assert!(read(&main_repo.join("one.txt")).contains("written"));
+}
+
+/// The worker of the cut test: the free agent works ahead on piece 0 and
+/// blocks until piece 0's write ends; the cut is then set and the work-ahead
+/// returns Cut. Piece 1 needs piece 0, so it starts when piece 0 is ready.
+struct AheadCut {
+    write0_end: Arc<EventGate>,
+    calls: Mutex<Vec<(Agent, usize)>>,
+}
+
+impl Worker for AheadCut {
+    fn works_ahead(&self) -> bool {
+        true
+    }
+
+    fn ahead(&self, agent: Agent, task: &Task, stop: &AtomicBool) -> Result<Option<String>, String> {
+        self.calls.lock().unwrap().push((agent, task.id));
+        if task.id == 0 {
+            // Block until piece 0's write ends.
+            if !self.write0_end.wait(Duration::from_secs(60)) {
+                return Err("the write of piece 0 did not end in time".into());
+            }
+            // The cut is set as soon as the write ends: wait for it, bounded.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !stop.load(Ordering::SeqCst) {
+                if Instant::now() >= deadline {
+                    return Err("the cut was not set in time".into());
+                }
+                std::thread::yield_now();
+            }
+            return Ok(Some("ahead text".into()));
+        }
+        Ok(None)
+    }
+
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn the_work_ahead_is_cut_when_the_first_piece_is_ready_and_the_second_starts() {
+    let t = Temp::new("ahead-cut");
+    let (main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["two.txt".into()], vec![0], false).unwrap();
+    let write0_end = Arc::new(EventGate::new(What::Write, 0, 1, false));
+    let worker = AheadCut {
+        write0_end: Arc::clone(&write0_end),
+        calls: Mutex::new(Vec::new()),
+    };
+    let write0_sink = write0_end.sink();
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        &[],
+        Duration::from_secs(60),
+        move |e: &Event| write0_sink(e),
+    )
+    .unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    // The work ahead on piece 0 was cut when piece 0 became ready.
+    let calls = worker.calls.lock().unwrap().clone();
+    let on0 = calls.iter().filter(|(_, id)| *id == 0).count();
+    assert_eq!(on0, 1, "ahead calls on piece 0: {calls:?}");
+    let rec = summary
+        .ahead
+        .iter()
+        .find(|r| r.id == 0)
+        .expect("a record for piece 0");
+    match &rec.end {
+        AheadEnd::Cut(Some(text)) => assert_eq!(text, "ahead text"),
+        other => panic!("the ahead on piece 0 ended {other:?}"),
+    }
+    // The second piece started: it was written and both pieces joined.
+    assert!(summary.board.writer(1).is_some(), "piece 1 was never written");
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    assert_eq!(summary.board.state(1), State::Joined, "task 1");
+    assert!(read(&main_repo.join("one.txt")).contains("written"));
+    assert!(read(&main_repo.join("two.txt")).contains("written"));
+}
+
+/// The worker of the works_ahead-false test: ahead records its calls, so the
+/// test can prove it was never called.
+struct AheadNever {
+    calls: Mutex<Vec<(Agent, usize)>>,
+}
+
+impl Worker for AheadNever {
+    fn works_ahead(&self) -> bool {
+        false
+    }
+
+    fn ahead(&self, agent: Agent, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
+        self.calls.lock().unwrap().push((agent, task.id));
+        Ok(Some("never".into()))
+    }
+
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn with_works_ahead_false_ahead_is_never_called() {
+    let t = Temp::new("ahead-never");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    let worker = AheadNever {
+        calls: Mutex::new(Vec::new()),
+    };
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        &[],
+        Duration::from_secs(60),
+        |_| {},
+    )
+    .unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    let calls = worker.calls.lock().unwrap();
+    assert!(calls.is_empty(), "ahead was called: {calls:?}");
+    assert!(summary.ahead.is_empty(), "a record was kept: {:?}", summary.ahead);
+}
+
+/// The worker of the Err test: ahead fails; the run still ends Done and the
+/// record says Failed.
+struct AheadErr {
+    calls: Mutex<Vec<usize>>,
+}
+
+impl Worker for AheadErr {
+    fn works_ahead(&self) -> bool {
+        true
+    }
+
+    fn ahead(&self, agent: Agent, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
+        self.calls.lock().unwrap().push(task.id);
+        let _ = agent;
+        Err("ahead failed on purpose".into())
+    }
+
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn an_ahead_that_returns_err_ends_the_run_done_and_the_record_says_failed() {
+    let t = Temp::new("ahead-err");
+    let (main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    let worker = AheadErr {
+        calls: Mutex::new(Vec::new()),
+    };
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        &[],
+        Duration::from_secs(60),
+        |_| {},
+    )
+    .unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    let calls = worker.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "ahead calls: {calls:?}");
+    assert_eq!(summary.ahead.len(), 1, "ahead records");
+    match &summary.ahead[0].end {
+        AheadEnd::Failed(why) => assert_eq!(why, "ahead failed on purpose"),
+        other => panic!("the ahead ended {other:?}"),
+    }
+    // The Err did not fail the piece: it is in main.
+    assert!(read(&main_repo.join("one.txt")).contains("written"));
+}
+
+/// The worker of the early-return test: ahead answers the first time and
+/// panics if called again; the loop must not call it again for the same piece.
+struct AheadEarly {
+    first: Mutex<bool>,
+    calls: Mutex<Vec<usize>>,
+}
+
+impl Worker for AheadEarly {
+    fn works_ahead(&self) -> bool {
+        true
+    }
+
+    fn ahead(&self, agent: Agent, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
+        self.calls.lock().unwrap().push(task.id);
+        let _ = agent;
+        let mut first = self.first.lock().unwrap();
+        if *first {
+            // The first call already happened: a second call for the same
+            // piece must never reach here.
+            panic!("ahead was called again for the same piece");
+        }
+        *first = true;
+        Ok(Some("first".into()))
+    }
+
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn an_ahead_that_returns_early_is_not_called_again_for_the_same_piece() {
+    let t = Temp::new("ahead-early");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    let worker = AheadEarly {
+        first: Mutex::new(false),
+        calls: Mutex::new(Vec::new()),
+    };
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        &[],
+        Duration::from_secs(60),
+        |_| {},
+    )
+    .unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    let calls = worker.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "ahead was called again: {calls:?}");
+    assert_eq!(calls[0], 0, "the ahead piece id");
 }
