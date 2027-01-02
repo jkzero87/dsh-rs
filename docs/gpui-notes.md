@@ -13,6 +13,9 @@ Versions in app/Cargo.lock: gpui 0.3.0 (L2287), gpui-base 1.0.0 (L2358), gpui-co
 - `min_w_0`: prefix `min_w` (styles.rs:869-874) with suffix `0` = px(0.) (styles.rs:928-932).
 - Why a text does not wrap in a flex row without `min_w_0`: gpui's Style default is `min_size: Size::auto()` (gpui-0.3.0/src/style.rs:789), auto goes to taffy (gpui-0.3.0/src/taffy.rs:927), and taffy 0.16.1 gives flex items a content-based automatic minimum size (taffy-0.16.1/src/compute/flexbox.rs:65-67): a `flex_1` child cannot shrink below its content width, so the text keeps one line; `min_w_0` lowers the floor to 0 and the text wraps.
 - Example: `strip_cell` (app/src/strip.rs:194-196): fixed width gets `.w(w).flex_shrink_0()`, the rest `.flex_1().min_w_0()`; nowrap labels at strip.rs:240.
+- Where gpui breaks a line (clamp_title task, commit cd9eccf): `wrap_line` (gpui-0.3.0/src/text_system/line_wrapper.rs:77) walks the positions of `break_indices` (line_wrapper.rs:515-518), icu_segmenter's UAX #14 line segmenter: a break is allowed after a space and after '/' and '-', forbidden before '/' and '.'.
+- So "tools/think_measure.py" is one space-word yet two segments ("tools/" + "think_measure.py"); counting words only by spaces saw it as fitting two lines and returned the title unclamped, and gpui wrapped past the card with no ellipsis.
+- `clamp_title` follows wrap_line: app/src/sidebar/rows.rs:267-308 splits the title at the same break positions (after '/' and '-', after a space unless the next char is '/' or '.'), and the two-line count walk (rows.rs:309-339) runs over those segments; the cut keeps its word/character behaviour.
 
 ## Bounds in the layout tests
 - `on_prepaint` (gpui-base-1.0.0/src/element_ext.rs:51-54): callback with the element's resolved bounds at prepaint; works on any element. Example: `probe_hook` (app/src/strip.rs:96) attached in `strip_cell` (strip.rs:193), read with `capture.borrow().get(name)` (app/src/layout_test.rs:17).

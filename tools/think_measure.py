@@ -10,6 +10,12 @@ Without arguments: the last 10 sessions. --since keeps the sessions that start
 at or after it (local time); a prefix keeps the sessions whose id (the uuid
 part) starts with it. --root and --logs move the two directories, for tests.
 
+A session whose work is inside "pair/event" lines (two agents, A and B, each
+with its own engine log: A on qwen4_rust_* port 8094, B on qwen4_gpu1_8095_*)
+gets one row per agent, with " A" or " B" after the id; the summary counts
+those rows like sessions, in lines of their own ("two agents, on" and
+"two agents, rest"). An event the log holds twice counts once.
+
 The row, one line per session, sorted by start time:
   start   id       the session start (local) and the first 8 characters of its id
   steps   outTok   model replies (assistant/message) and their usage.outputTokens
@@ -25,10 +31,11 @@ The row, one line per session, sorted by start time:
                    the log does not say
 
 After the table, a summary: one line for the sessions with word-bias "on" and
-one for the rest ("off" and "-" together), each with the number of sessions
-and the medians of r/a, hes/1k, ms/win and dr/win ("-" values skipped), over
-the sessions with steps >= --min-steps and argsCh >= --min-args; "too few"
-marks a group with fewer than 3 sessions. --selftest runs the in-memory test
+one for the rest ("off" and "-" together), then one line each for the two-agent
+rows ("two agents, on" and "two agents, rest"), each with the number of
+sessions or rows and the medians of r/a, hes/1k, ms/win and dr/win ("-" values
+skipped), over the rows with steps >= --min-steps and argsCh >= --min-args;
+"too few" marks a group with fewer than 3. --selftest runs the in-memory test
 of the medians and the summary and exits.
 
 Those e5 lines have no time and no session id, so the log is matched to the
@@ -66,6 +73,9 @@ MARK = re.compile(r"engine-server: (?:think-stop closed a thought|thinking budge
                   r"the model ended while thinking)")
 BIAS_ON = re.compile(r"engine-server: word-bias: \d+ words")
 BIAS_OFF = re.compile(r"engine-server: word-bias off")
+LISTEN = re.compile(r"engine-server: listening on [\d.]+:(\d+)")
+# the pair agents and the port each one serves on
+AGENT_PORTS = {"A": 8094, "B": 8095}
 
 HESITATION = re.compile(r"\b(?:actually|hmm|wait|but|maybe|alternatively|reconsider|rethink|revisit)\b"
                         r"|\bin any case\b", re.IGNORECASE)
@@ -77,11 +87,11 @@ def log_key(path):
 
 
 def load_logs(logs_dir):
-    """[(path, entries, markers, bias, byprompt)] in file order; entries are
-    (lineno, kind, prompt, tokens, ms, proposed, windows)."""
+    """[(path, entries, markers, bias, byprompt, port)] in file order; entries
+    are (lineno, kind, prompt, tokens, ms, proposed, windows)."""
     logs = []
     for path in sorted(glob.glob(os.path.join(logs_dir, "qwen4_*.log")), key=log_key):
-        entries, markers, bias = [], [], None
+        entries, markers, bias, port = [], [], None, None
         with open(path, encoding="utf-8", errors="replace") as f:
             for lineno, line in enumerate(f, 1):
                 m = E5.search(line)
@@ -94,17 +104,19 @@ def load_logs(logs_dir):
                     bias = "off"
                 elif BIAS_ON.search(line):
                     bias = "on"
+                elif port is None and (m := LISTEN.search(line)):
+                    port = int(m.group(1))
         byprompt = {}
         for k, e in enumerate(entries):
             byprompt.setdefault(e[2], []).append(k)
-        logs.append((path, entries, markers, bias, byprompt))
+        logs.append((path, entries, markers, bias, byprompt, port))
     return logs
 
 
 def chains_for(prompt, out, logs):
     """Completed chains [(log index, [entry indices])] for one reply."""
     found = []
-    for li, (_path, entries, markers, _bias, byprompt) in enumerate(logs):
+    for li, (_path, entries, markers, _bias, byprompt, _port) in enumerate(logs):
         for k in byprompt.get(prompt, []):
             stack = [(k, entries[k][3], entries[k][2] + entries[k][3], [k], entries[k][1])]
             while stack:
@@ -134,9 +146,15 @@ def chains_for(prompt, out, logs):
 
 
 def scan_session(path):
-    """(start ms, id, steps, out, think, args, reasoning text, [(prompt, out)])."""
-    start, sid, steps, out, think, args = None, None, 0, 0, 0, 0
+    """(start ms, id, top, agents): top is (steps, out, think, args, reasoning
+    text, [(prompt, out)]) for the plain assistant/message lines; agents maps
+    each agent "A"/"B" with assistant/message events inside pair/event lines to
+    the same tuple, and is empty when the session has none. An event the file
+    holds twice counts once."""
+    start, sid = None, None
+    steps, out, think, args = 0, 0, 0, 0
     thoughts, pairs = [], []
+    agents, seen = {}, set()
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             try:
@@ -161,18 +179,43 @@ def scan_session(path):
                         thoughts.append(text)
                     elif part.get("type") == "tool-call":
                         args += len(part.get("arguments") or "")
-    return start, sid, steps, out, think, args, "\n".join(thoughts), pairs
+            elif kind == "pair/event":
+                data = event.get("data") or {}
+                params = data.get("params")
+                ev = params.get("event") if isinstance(params, dict) else None
+                agent = data.get("agent")
+                if not isinstance(ev, dict) or ev.get("type") != "assistant/message" or agent not in AGENT_PORTS:
+                    continue
+                key = (agent, ev.get("seq"), ev.get("time"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                evd = ev.get("data") or {}
+                usage = evd.get("usage") or {}
+                o = usage.get("outputTokens") or 0
+                a = agents.setdefault(agent, [0, 0, 0, 0, [], []])
+                a[0] += 1
+                a[1] += o
+                a[5].append(((usage.get("cacheReadTokens") or 0) + (usage.get("inputTokens") or 0), o))
+                for part in (evd.get("message") or {}).get("content") or []:
+                    if part.get("type") == "reasoning":
+                        a[2] += len(part.get("text") or "")
+                        a[4].append(part.get("text") or "")
+                    elif part.get("type") == "tool-call":
+                        a[3] += len(part.get("arguments") or "")
+    top = (steps, out, think, args, "\n".join(thoughts), pairs)
+    agents = {a: (v[0], v[1], v[2], v[3], "\n".join(v[4]), v[5]) for a, v in sorted(agents.items())}
+    return start, sid, top, agents
 
 
-def measure(path, logs):
-    start, sid, steps, out, think, args, reasoning, pairs = scan_session(path)
-    if start is None:
-        return None
-    uuid = sid[len("session-"):] if sid.startswith("session-") else (sid or "")
+def row_for(sid, steps, out, think, args, reasoning, pairs, start, logs):
+    """The row tuple for one session or one agent of a pair session, over the
+    given engine logs."""
     # log matching: ms per window and drafts proposed per window
     ms = drafts = windows = 0.0
     bias_logs = set()
     matched = True
+    used = set()  # an engine line two chains share counts once
     for prompt, o in pairs:
         if o == 0:
             continue  # no tokens made: no engine line of its own
@@ -183,6 +226,9 @@ def measure(path, logs):
         for li, chain in found:
             _path, entries = logs[li][0], logs[li][1]
             for k in chain:
+                if (li, k) in used:
+                    continue
+                used.add((li, k))
                 _ln, _kind, _p, _t, ms_k, prop_k, win_k = entries[k]
                 ms += ms_k
                 drafts += prop_k
@@ -197,8 +243,24 @@ def measure(path, logs):
     words = len(reasoning.split())
     hes = "-" if steps == 0 or words == 0 else f"{len(HESITATION.findall(reasoning)) / words * 1000:.1f}"
     return (datetime.datetime.fromtimestamp(start / 1000).strftime("%Y-%m-%d %H:%M"),
-            uuid[:8], steps, out, think, args,
+            sid, steps, out, think, args,
             "-" if args == 0 else f"{think / args:.2f}", hes, ms_s, dr_s, bias)
+
+
+def measure(path, logs):
+    """[(row, agent)]: agent None for a plain session, "A"/"B" for a pair."""
+    start, sid, top, agents = scan_session(path)
+    if start is None:
+        return None
+    uuid = sid[len("session-"):] if sid.startswith("session-") else (sid or "")
+    if agents:
+        out = []
+        for agent, data in agents.items():
+            port = AGENT_PORTS.get(agent)
+            agent_logs = [l for l in logs if l[5] == port] or logs
+            out.append((row_for(uuid[:8] + " " + agent, *data, start, agent_logs), agent))
+        return out
+    return [(row_for(uuid[:8], *top, start, logs), None)]
 
 
 def median(values):
@@ -213,22 +275,31 @@ def median(values):
 SUMMARY_COLS = ((6, "r/a", 2), (7, "hes/1k", 1), (8, "ms/win", 1), (9, "dr/win", 1))
 
 
-def summary_lines(rows, min_steps, min_args):
-    """One line per word-bias group ("on", then the rest) over the rows with
-    steps >= min_steps and argsCh >= min_args; "-" medians are skipped."""
-    groups = {"on": [], "off/-": []}
-    for r in rows:
-        if r[2] >= min_steps and r[5] >= min_args:
+def summary_lines(rows, min_steps, min_args, agents=None):
+    """One line per group over the rows with steps >= min_steps and argsCh >=
+    min_args; "-" medians are skipped. Groups: the sessions by word-bias
+    ("on", then the rest), then the two-agent rows in lines of their own
+    ("two agents, on", "two agents, rest"); agents is the parallel list of
+    None/"A"/"B" markers."""
+    groups = {"on": [], "off/-": [], "two agents, on": [], "two agents, rest": []}
+    for i, r in enumerate(rows):
+        if r[2] < min_steps or r[5] < min_args:
+            continue
+        agent = agents[i] if agents else None
+        if agent is None:
             groups["on" if r[10] == "on" else "off/-"].append(r)
+        else:
+            groups["two agents, on" if r[10] == "on" else "two agents, rest"].append(r)
     lines = []
-    for label in ("on", "off/-"):
+    for label in ("on", "off/-", "two agents, on", "two agents, rest"):
         grp = groups[label]
         parts = []
         for col, name, digits in SUMMARY_COLS:
             med = median([float(r[col]) for r in grp if r[col] != "-"])
             parts.append(f"{name} {'-' if med is None else format(med, f'.{digits}f')}")
         n = len(grp)
-        line = f"  {label} {n} session{'' if n == 1 else 's'}  " + "  ".join(parts)
+        unit = "session" if label in ("on", "off/-") else "row"
+        line = f"  {label} {n} {unit}{'' if n == 1 else 's'}  " + "  ".join(parts)
         if n < 3:
             line += "  too few"
         lines.append(line)
@@ -305,22 +376,24 @@ def main():
         uuid = sid[len("session-"):] if sid.startswith("session-") else sid
         if prefs and not any(uuid.lower().startswith(p) for p in prefs):
             continue
-        row = measure(path, logs)
-        if row is not None:
-            rows.append((start, row))
+        rows_found = measure(path, logs)
+        if rows_found is not None:
+            for row, agent in rows_found:
+                rows.append((start, row, agent))
     if not args.since and not prefs:
         rows.sort(key=lambda x: x[0], reverse=True)
         rows = rows[:LAST]
     rows.sort(key=lambda x: x[0])
 
     header = ("start", "id", "steps", "outTok", "thinkCh", "argsCh", "r/a", "hes/1k", "ms/win", "dr/win", "bias")
-    table = [header] + [row for _start, row in rows]
+    table = [header] + [row for _start, row, _agent in rows]
     widths = [max(len(str(r[c])) for r in table) for c in range(len(header))]
     for r in table:
         print("  ".join(str(v).rjust(w) if i not in (0, 1, len(header) - 1) else str(v).ljust(w)
                         for i, (v, w) in enumerate(zip(r, widths))))
     print(f"summary (sessions with steps >= {args.min_steps} and argsCh >= {args.min_args})")
-    for line in summary_lines([row for _start, row in rows], args.min_steps, args.min_args):
+    for line in summary_lines([row for _start, row, _agent in rows], args.min_steps, args.min_args,
+                              [agent for _start, _row, agent in rows]):
         print(line)
 
 
