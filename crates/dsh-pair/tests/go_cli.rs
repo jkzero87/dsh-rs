@@ -1699,6 +1699,88 @@ fn the_final_text_lists_the_pieces_longest_first_after_the_work_line() {
     );
 }
 
+/// The early writes in the final text: one line per record after the lines
+/// of the pieces — the agent, the title, the seconds of the write and of
+/// the wait for the pieces below it, and the landing: clean, settled or
+/// written again. No line when there is no record. The Summary is made by
+/// hand; no server runs.
+#[test]
+fn the_final_text_lines_the_early_writes_after_the_pieces() {
+    let plan = dsh_pair::plan::Plan::parse(
+        r#"{"goal": "ship", "tasks": [
+            {"title": "one", "request": "r", "files": ["a.txt"], "minutes": 1, "review": false},
+            {"title": "two", "request": "r", "files": ["b.txt"], "minutes": 1, "review": false},
+            {"title": "three", "request": "r", "files": ["c.txt"], "minutes": 1, "review": false}
+        ]}"#,
+    )
+    .unwrap();
+    let summary = dsh_pair::pair::Summary {
+        board: dsh_pair::Board::new(),
+        joins: 0,
+        reviews: 0,
+        fixes: 0,
+        times: [None, None],
+        pieces: vec![],
+        ahead: vec![],
+        early: vec![
+            dsh_pair::pair::EarlyRecord {
+                agent: dsh_pair::Agent::A,
+                id: 0,
+                write_seconds: 130.0,
+                wait_seconds: 15.0,
+                land: dsh_pair::pair::Land::Clean,
+            },
+            dsh_pair::pair::EarlyRecord {
+                agent: dsh_pair::Agent::A,
+                id: 1,
+                write_seconds: 48.0,
+                wait_seconds: 3.0,
+                land: dsh_pair::pair::Land::Settled,
+            },
+            dsh_pair::pair::EarlyRecord {
+                agent: dsh_pair::Agent::B,
+                id: 2,
+                write_seconds: 61.0,
+                wait_seconds: 2.0,
+                land: dsh_pair::pair::Land::Retried,
+            },
+        ],
+        ahead_used: vec![],
+        checks: vec![],
+        set_aside: vec![],
+        no_change: vec![],
+        stopped: None,
+    };
+    let text =
+        dsh_pair::gocmd::build_final_text(&plan, &summary, &[], &[], 1.0, &None, &[]);
+    assert!(
+        text.lines().any(|l| l
+            == "- A began early: one, wrote 2m 10s, waited 15s for the pieces below it, landed clean"),
+        "the clean line: {text}"
+    );
+    assert!(
+        text.lines().any(|l| l
+            == "- A began early: two, wrote 48s, waited 3s for the pieces below it, settled"),
+        "the settled line: {text}"
+    );
+    assert!(
+        text.lines().any(|l| l
+            == "- B began early: three, wrote 1m 1s, waited 2s for the pieces below it, written again"),
+        "the written-again line: {text}"
+    );
+    // No record, no line.
+    let summary = dsh_pair::pair::Summary {
+        early: vec![],
+        ..summary
+    };
+    let text =
+        dsh_pair::gocmd::build_final_text(&plan, &summary, &[], &[], 1.0, &None, &[]);
+    assert!(
+        !text.lines().any(|l| l.contains("began early")),
+        "an early line is in without records: {text}"
+    );
+}
+
 /// "an after command whose path changed runs once in the original repo; one
 /// whose path did not change does not run." A one-task plan writes a.txt;
 /// the "after" list carries one command with paths ["a.txt"] that appends to

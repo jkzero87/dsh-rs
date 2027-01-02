@@ -214,6 +214,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         ));
     }
     let (file_checks, file_limit, ahead) = defaults::read_checks(repo)?;
+    let early = defaults::read_early(repo)?;
     let file_after = defaults::read_after(repo)?;
     let limit_min = file_limit.unwrap_or(defaults::DEFAULT_LIMIT_MIN);
     // The head main has at the start of the run: the "after" commands choose
@@ -281,6 +282,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         &file_checks,
         limit_min,
         ahead,
+        early,
         &approvals,
         &lefts,
     ) {
@@ -783,6 +785,7 @@ fn run_phase(
     file_checks: &[defaults::FileCheck],
     limit_min: u64,
     ahead: bool,
+    early: bool,
     approvals: &Arc<Approvals>,
     lefts: &Arc<Mutex<BTreeMap<usize, String>>>,
 ) -> Result<Summary, String> {
@@ -840,6 +843,7 @@ fn run_phase(
         states: Arc::clone(&states),
         lefts: Arc::clone(lefts),
         ahead,
+        early,
         ahead_same: Mutex::new(None),
     };
     let on_event = |event: &Event| {
@@ -1103,6 +1107,30 @@ pub fn build_final_text(
         parts.push(work);
     }
     parts.extend(piece_lines.into_iter().map(|(_, line)| line));
+    // One line per record of the early writes, after the lines of the
+    // pieces: the agent, the title of the piece, the seconds of its write
+    // and of its wait for the pieces below it, and how it landed — clean,
+    // settled or written again. No line when the list is empty.
+    let early_lines: Vec<String> = summary
+        .early
+        .iter()
+        .map(|rec| {
+            let land = match rec.land {
+                crate::pair::Land::Clean => "landed clean".to_string(),
+                crate::pair::Land::Settled => "settled".to_string(),
+                crate::pair::Land::Retried => "written again".to_string(),
+            };
+            format!(
+                "- {} began early: {}, wrote {}, waited {} for the pieces below it, {}",
+                word(rec.agent),
+                plan.tasks[rec.id].title,
+                piece_time_text(rec.write_seconds),
+                piece_time_text(rec.wait_seconds),
+                land
+            )
+        })
+        .collect();
+    parts.extend(early_lines);
     // One line per record of the work ahead, after the lines of the
     // pieces: the agent, the title of the piece, the time, how it ended —
     // ready, cut, nothing, failed with its reason — the subjects of the
@@ -1468,6 +1496,10 @@ struct ServeWorker {
     /// The "ahead" switch of `.dsh-pair.json`: when on, a free agent works
     /// ahead ([`Worker::works_ahead`]).
     ahead: bool,
+    /// The "early" switch of `.dsh-pair.json`: when on with "ahead", a free
+    /// agent begins the next piece on top of the unfinished work of the
+    /// other ([`Worker::writes_early`]).
+    early: bool,
     /// The piece of the work ahead that runs now — its id and whether the
     /// piece was being written when the work ahead started — recorded by
     /// [`ServeWorker::ahead`] and read by [`ServeWorker::write`]: the
@@ -1571,6 +1603,19 @@ impl ServeWorker {
     /// line between them; the prompt as it is when the block is empty.
     fn prompt_with_block(&self, agent: Agent, prompt: String) -> String {
         let block = self.with_states(|states| states.block(agent));
+        if block.is_empty() {
+            prompt
+        } else {
+            format!("{block}\n\n{prompt}")
+        }
+    }
+
+    /// The prompt with the [`States::block_early`] of `agent` before it —
+    /// the block without the TAKEN lines, an early write needs those files
+    /// — one empty line between them; the prompt as it is when the block
+    /// is empty.
+    fn prompt_with_block_early(&self, agent: Agent, prompt: String) -> String {
+        let block = self.with_states(|states| states.block_early(agent));
         if block.is_empty() {
             prompt
         } else {
@@ -1683,6 +1728,47 @@ impl Worker for ServeWorker {
         }
     }
 
+    /// The early write: as [`ServeWorker::write`], with two differences —
+    /// the block of states goes without the TAKEN lines, this piece needs
+    /// those files, and the [`early_block`] of the pieces the piece is
+    /// built on goes before the card.
+    fn write_early(
+        &self,
+        agent: Agent,
+        copy: &Path,
+        task: &crate::Task,
+        base: &[usize],
+    ) -> Result<String, String> {
+        // Before the step: the task is taken with its files, and the head
+        // of the copy is kept for the changes since it.
+        self.with_states(|states| states.take(agent, task.id, &task.files));
+        let head = self.head(copy);
+        let titles: Vec<String> = base
+            .iter()
+            .map(|&id| self.plan.tasks[id].title.clone())
+            .collect();
+        let prompt = self.prompt_with_block_early(
+            agent,
+            format!(
+                "{}\n\n{}",
+                early_block(&titles),
+                write_prompt(&self.plan.brief(task.id))
+            ),
+        );
+        match self.piece(agent, copy, task, &prompt) {
+            Ok(answer) => {
+                self.record_changes(agent, task, copy, &head);
+                self.record_left(task.id, &answer);
+                Ok(answer)
+            }
+            Err(why) => {
+                // The task is dropped off the table.
+                self.with_states(|states| states.release(task.id));
+                Err(why)
+            }
+        }
+    }
+
     fn review(
         &self,
         agent: Agent,
@@ -1728,6 +1814,12 @@ impl Worker for ServeWorker {
 
     fn works_ahead(&self) -> bool {
         self.ahead
+    }
+
+    /// The early write is on only when both switches are on: the free agent
+    /// works ahead and begins the next piece on top of the unfinished work.
+    fn writes_early(&self) -> bool {
+        self.ahead && self.early
     }
 
     /// One serve step in the agent's copy, in a new session, with the same
@@ -1822,6 +1914,69 @@ impl Worker for ServeWorker {
             Err(why) => Err(why),
         }
     }
+
+    /// The settle of an early write: the session of the piece — the one
+    /// [`ServeWorker::piece`] recorded — goes on with the [`settle_prompt`];
+    /// when it cannot be resumed, a new one runs it, as `piece` does. An Ok
+    /// answer updates the changes and the LEFT lines, as [`ServeWorker::write`]
+    /// does.
+    fn settle(
+        &self,
+        agent: Agent,
+        copy: &Path,
+        task: &crate::Task,
+        kept: &Kept,
+        conflict: &[String],
+    ) -> Result<String, String> {
+        let head = self.head(copy);
+        let prompt = settle_prompt(
+            &write_prompt(&self.plan.brief(task.id)),
+            kept,
+            conflict,
+        );
+        let module = self.modules[task.id];
+        let known = {
+            let pieces = self.pieces.lock().unwrap_or_else(|p| p.into_inner());
+            pieces.get(&(agent.index(), module)).cloned()
+        };
+        let answer = match known {
+            Some((session, _)) => {
+                match self.step(
+                    agent,
+                    copy,
+                    task.id,
+                    &prompt,
+                    &SessionUse::Resume(session.clone()),
+                    true,
+                ) {
+                    Ok(answer) => {
+                        self.record(agent, module, copy, &session);
+                        Ok(answer)
+                    }
+                    Err(why) if why.starts_with("resume: ") => {
+                        eprintln!(
+                            "dsh-pair: the resume of {} in module {module} failed, the settle goes on in a new session: {why}",
+                            word(agent)
+                        );
+                        let id = new_session_id()?;
+                        let answer = self.step(agent, copy, task.id, &prompt, &SessionUse::New(id.clone()), true)?;
+                        self.record(agent, module, copy, &id);
+                        Ok(answer)
+                    }
+                    Err(why) => Err(why),
+                }
+            }
+            None => {
+                let id = new_session_id()?;
+                let answer = self.step(agent, copy, task.id, &prompt, &SessionUse::New(id.clone()), true)?;
+                self.record(agent, module, copy, &id);
+                Ok(answer)
+            }
+        }?;
+        self.record_changes(agent, task, copy, &head);
+        self.record_left(task.id, &answer);
+        Ok(answer)
+    }
 }
 
 /// The DONE AHEAD block of a write whose piece the other agent worked ahead
@@ -1837,6 +1992,40 @@ fn done_ahead(kept: &Kept) -> String {
         kept.tip,
         kept.start,
         kept.tip
+    )
+}
+
+/// The block before the card of an early write: the pieces the piece is
+/// built on, one "- title" line each, and what the agent does with the
+/// unfinished copy. Pure.
+fn early_block(titles: &[String]) -> String {
+    let list = titles
+        .iter()
+        .map(|title| format!("- {title}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "YOU BEGIN EARLY\nThe other agent has not finished these pieces yet, and your piece is built on top of them:\n{list}\nYour copy holds what it had a moment ago. If the last commit is \"the draft of the other agent\", that is unfinished work: it may not compile yet. It is not yours: do not finish it, correct it or commit it again.\n- Do your whole piece as your card says. You may change the files that your card names, also when the other agent is in them: each works in its own copy.\n- Touch only the lines that your piece needs, and keep your change apart from the code of those pieces. The program will put your commits on top of their final version.\n- For what those pieces will leave, use the names and signatures that your card gives.\n- If something does not compile because of the unfinished part, write your code and its tests anyway, commit, and say in the commit message what you could not run.\n- Small commits. Do not rebase, do not change branch main."
+    )
+}
+
+/// The prompt of a settle: the finished pieces below the piece, with their
+/// commits, the conflict — or the piece set aside when there is none — and
+/// the card of the piece. Pure.
+fn settle_prompt(card: &str, kept: &Kept, conflict: &[String]) -> String {
+    let conflict = if conflict.is_empty() {
+        "A piece that yours was built on was set aside: its code is not here. Do your piece without it where you can, and say what is missing.".to_string()
+    } else {
+        format!("They conflict in: {}", conflict.join(", "))
+    };
+    format!(
+        "THE PIECES BELOW YOURS ARE FINISHED\nYou began this piece early. Your copy is now on the final version of the code, without your commits. They are {}..{}:\n{}\n{}\nPut your piece on top of this version: bring your commits with git cherry-pick, resolve what conflicts by keeping what the finished pieces do and adding what yours needs, or write the change again where that is simpler. Look at what changed with git diff {} HEAD -- FILE. Then run the tests of your piece and commit. Your card is the same:\n{}",
+        kept.start,
+        kept.tip,
+        kept.subjects.join("\n"),
+        conflict,
+        kept.start,
+        card
     )
 }
 
@@ -2127,6 +2316,73 @@ mod tests {
         assert!(
             !ahead_prompt(&plan, 0, true, None).contains("AHEAD.md"),
             "form b carries the AHEAD.md line"
+        );
+    }
+
+    /// The block before the card of an early write: the pieces below, one
+    /// "- title" line each, and the rules of the unfinished copy, as they
+    /// are.
+    #[test]
+    fn early_block_names_the_pieces_below_it() {
+        assert_eq!(
+            early_block(&["one".to_string(), "two".to_string()]),
+            "YOU BEGIN EARLY\n\
+The other agent has not finished these pieces yet, and your piece is built on top of them:\n\
+- one\n\
+- two\n\
+Your copy holds what it had a moment ago. If the last commit is \"the draft of the other agent\", that is unfinished work: it may not compile yet. It is not yours: do not finish it, correct it or commit it again.\n\
+- Do your whole piece as your card says. You may change the files that your card names, also when the other agent is in them: each works in its own copy.\n\
+- Touch only the lines that your piece needs, and keep your change apart from the code of those pieces. The program will put your commits on top of their final version.\n\
+- For what those pieces will leave, use the names and signatures that your card gives.\n\
+- If something does not compile because of the unfinished part, write your code and its tests anyway, commit, and say in the commit message what you could not run.\n\
+- Small commits. Do not rebase, do not change branch main."
+        );
+    }
+
+    /// The prompt of a settle: the commits of the finished pieces with
+    /// their range and subjects, the files the conflict named, and the
+    /// card of the piece.
+    #[test]
+    fn settle_prompt_carries_the_commits_and_the_conflict_files() {
+        let kept = Kept {
+            start: "abc123def".to_string(),
+            tip: "456abc789".to_string(),
+            commits: 1,
+            files: vec!["shared.txt".to_string()],
+            subjects: vec!["fake".to_string()],
+        };
+        assert_eq!(
+            settle_prompt("THE CARD", &kept, &["a.rs".to_string(), "b.rs".to_string()]),
+            "THE PIECES BELOW YOURS ARE FINISHED\n\
+You began this piece early. Your copy is now on the final version of the code, without your commits. They are abc123def..456abc789:\n\
+fake\n\
+They conflict in: a.rs, b.rs\n\
+Put your piece on top of this version: bring your commits with git cherry-pick, resolve what conflicts by keeping what the finished pieces do and adding what yours needs, or write the change again where that is simpler. Look at what changed with git diff abc123def HEAD -- FILE. Then run the tests of your piece and commit. Your card is the same:\n\
+THE CARD"
+        );
+    }
+
+    /// With no conflict files a piece below was set aside: the prompt says
+    /// so in its place.
+    #[test]
+    fn settle_prompt_says_the_set_aside_when_no_piece_conflicts() {
+        let kept = Kept {
+            start: "abc123def".to_string(),
+            tip: "456abc789".to_string(),
+            commits: 1,
+            files: vec!["shared.txt".to_string()],
+            subjects: vec!["fake".to_string()],
+        };
+        let prompt = settle_prompt("THE CARD", &kept, &[]);
+        assert!(
+            prompt.contains(
+                "A piece that yours was built on was set aside: its code is not here. Do your piece without it where you can, and say what is missing."
+            ),
+            "the set-aside text is not in: {prompt}"
+        );
+        assert!(
+            !prompt.contains("They conflict in:"),
+            "a conflict line is in: {prompt}"
         );
     }
 

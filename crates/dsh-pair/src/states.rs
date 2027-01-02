@@ -90,10 +90,21 @@ impl States {
     /// every change of a task that is not ready, of either agent, and every
     /// change of a ready task of the other agent.
     pub fn block(&self, agent: Agent) -> String {
+        self.block_lines(agent, true)
+    }
+
+    /// The block for `agent` without the TAKEN lines: they say "do not
+    /// change these files", and an early write needs the files the other
+    /// agent took. Every other line is as in [`States::block`].
+    pub fn block_early(&self, agent: Agent) -> String {
+        self.block_lines(agent, false)
+    }
+
+    fn block_lines(&self, agent: Agent, taken: bool) -> String {
         let other = agent.other();
         let mut lines: Vec<String> = Vec::new();
         for entry in self.tasks.values() {
-            if entry.agent == other && !entry.ready {
+            if taken && entry.agent == other && !entry.ready {
                 lines.push(format!(
                     "{} TAKEN {}: do not change these files",
                     letter(entry.agent),
@@ -186,5 +197,30 @@ mod tests {
         );
         states.release(0);
         assert_eq!(states.block(Agent::B), "");
+    }
+
+    #[test]
+    fn block_early_keeps_the_changed_and_ready_lines_without_the_taken() {
+        let mut states = States::default();
+        states.take(Agent::A, 0, &["crates/x/src/a.rs".to_string()]);
+        states.change(
+            Agent::A,
+            0,
+            "Summary",
+            "fn  summary (x: u32) -> u32",
+            &["crates/x/tests/c.rs".to_string()],
+        );
+        states.change(Agent::B, 0, "Other", "struct Other;", &[]);
+        // Not ready: the TAKEN line goes, the CHANGED lines stay.
+        assert_eq!(
+            states.block_early(Agent::B),
+            "STATES (A and B are the two agents)\nA CHANGED Summary, used in crates/x/tests/c.rs: fn summary (x: u32) -> u32\nA CHANGED Other: struct Other;"
+        );
+        states.ready(0);
+        // Ready: the READY lines stay.
+        assert_eq!(
+            states.block_early(Agent::B),
+            "STATES (A and B are the two agents)\nA READY Summary: fn summary (x: u32) -> u32\nA READY Other: struct Other;"
+        );
     }
 }

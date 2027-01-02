@@ -273,6 +273,33 @@ fn the_ahead_switch_reads_true_and_false_and_errs_on_anything_else() {
     }
 }
 
+/// The "early" switch next to "ahead", with the same rules: absent or false
+/// is off, true is on, and anything else — a string, a number, null — is an
+/// Err naming the file path.
+#[test]
+fn the_early_switch_reads_true_and_false_and_errs_on_anything_else() {
+    let t = Temp::new("early-switch");
+    let path = t.repo().join(".dsh-pair.json");
+    std::fs::write(&path, r#"{"early": true}"#).unwrap();
+    assert!(dsh_pair::defaults::read_early(t.repo()).unwrap());
+    std::fs::write(&path, r#"{"early": false}"#).unwrap();
+    assert!(!dsh_pair::defaults::read_early(t.repo()).unwrap());
+    std::fs::write(&path, r#"{"checks": []}"#).unwrap();
+    assert!(!dsh_pair::defaults::read_early(t.repo()).unwrap());
+    let want = path.display().to_string();
+    for bad in [
+        r#"{"early": "yes"}"#,
+        r#"{"early": 1}"#,
+        r#"{"early": null}"#,
+        r#"{"early": {}}"#,
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        let err = dsh_pair::defaults::read_early(t.repo()).unwrap_err();
+        assert!(err.contains(&want), "the path is not named: {err}");
+        assert!(err.contains("early"), "the Err names the switch: {err}");
+    }
+}
+
 /// A file that exists but cannot be read or parsed is an Err naming the
 /// file path: broken JSON, a checks that is not a list, a limit_min that
 /// is not a number, and a directory at the path.

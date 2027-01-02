@@ -243,6 +243,26 @@ pub fn read_checks(repo: &Path) -> Result<(Vec<FileCheck>, Option<u64>, bool), S
     Ok((checks, limit_min, ahead))
 }
 
+/// The "early" switch of `.dsh-pair.json` in the repo root `repo`, read next
+/// to "ahead" with the same rules: absent or false is off, true is on,
+/// anything else is an Err. A missing file means the switch off. A file that
+/// exists but cannot be read or parsed is an Err naming the file path.
+pub fn read_early(repo: &Path) -> Result<bool, String> {
+    let path = repo.join(".dsh-pair.json");
+    let value = match read_config(repo)? {
+        Some(value) => value,
+        None => return Ok(false),
+    };
+    match value.get("early") {
+        None => Ok(false),
+        Some(value) => match value.as_bool() {
+            Some(true) => Ok(true),
+            Some(false) => Ok(false),
+            None => Err(format!("{}: early is not true or false", path.display())),
+        },
+    }
+}
+
 /// The "after" list of `.dsh-pair.json` in the repo root `repo`, read with
 /// the same [`read_list`] code as the "checks" list: the commands a `go` run
 /// that joined every task and stopped nothing runs in the original repo at

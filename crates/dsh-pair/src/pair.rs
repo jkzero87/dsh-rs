@@ -78,6 +78,15 @@ pub trait Worker: Sync {
     fn write(&self, agent: Agent, copy: &Path, task: &Task, ahead: Option<&Kept>)
         -> Result<String, String>;
 
+    /// Writes the task early: the agent begins the piece on top of the
+    /// unfinished work of the other agent. `base` are the pieces the piece
+    /// is built on, in the order the plan gives them. The default body is
+    /// the write with nothing ahead: a worker that does not write early
+    /// keeps the work ahead as it is.
+    fn write_early(&self, agent: Agent, copy: &Path, task: &Task, _base: &[usize]) -> Result<String, String> {
+        self.write(agent, copy, task, None)
+    }
+
     /// Reviews the diff of the task in the agent's copy. None is clean;
     /// Some(report) has faults, and the report is kept for the fix.
     fn review(
@@ -1591,7 +1600,7 @@ fn early_write(
         cv.notify_all();
     }
     let write_started = Instant::now();
-    let answer = match worker.write(agent, &copy, task, None) {
+    let answer = match worker.write_early(agent, &copy, task, base) {
         Ok(a) => a,
         Err(e) => {
             let _ = hands.reset(agent, &peeked.main);
