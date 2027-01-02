@@ -29,14 +29,26 @@ impl ChatView {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
+                // The early piece: whether the task's piece was written
+                // early — a write step of the current turn with `early`
+                // true; the dock prefixes the row's title with it.
+                let early = todos
+                    .as_ref()
+                    .map(|todos| {
+                        (0..todos.len())
+                            .map(|index| pair_state::piece_early(&chat.state, index))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
                 (
                     todos,
                     chat.todo_folded,
                     chat.state.todos_stale,
                     pieces,
+                    early,
                 )
             })
-            .and_then(|(todos, folded, stale, pieces)| {
+            .and_then(|(todos, folded, stale, pieces, early)| {
                 let todos = todos?;
                 if todos.is_empty() {
                     return None;
@@ -237,7 +249,23 @@ impl ChatView {
                                                     bounds,
                                                 );
                                             })
-                                            .child(entry.content.clone()),
+                                            // The early piece: the dock's
+                                            // row prefixes the title with
+                                            // "early · " — the agent began
+                                            // it on top of the other
+                                            // agent's unfinished work.
+                                            .child(
+                                                if dock
+                                                    && early
+                                                        .get(index)
+                                                        .copied()
+                                                        .unwrap_or(false)
+                                                {
+                                                    format!("early · {}", entry.content)
+                                                } else {
+                                                    entry.content.clone()
+                                                },
+                                            ),
                                     )
                                     .child(
                                         div()

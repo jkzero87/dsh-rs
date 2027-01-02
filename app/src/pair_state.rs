@@ -499,7 +499,7 @@ mod dock;
 pub use dock::{
     NowWordClock, PairAgentRow, PairContextMemory, build_elapsed, ended_pair_rows, format_duration,
     join_elapsed, open_agent_dock_values, open_pair_rows, pair_dock_shown, pair_task_count,
-    pair_tooltip_text, piece_time,
+    pair_tooltip_text, piece_early, piece_time,
 };
 #[cfg(test)]
 pub use dock::{agent_avg_rate, agent_now_word};

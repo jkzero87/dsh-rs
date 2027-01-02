@@ -567,6 +567,22 @@ pub fn piece_time(state: &ChatState, task: usize) -> Option<(String, Duration, b
     Some((agent, Duration::from_millis(ms), running))
 }
 
+/// Whether one task's piece was written early: a write step of the task
+/// in the current turn with `early` true — the agent began it on top of
+/// the other agent's unfinished work. The same turn filter as
+/// [`piece_time`]: only the current turn's steps count.
+pub fn piece_early(state: &ChatState, task: usize) -> bool {
+    state
+        .pair_steps
+        .values()
+        .any(|step| {
+            step.task == Some(task)
+                && step.turn == state.current_turn
+                && step.word == "write"
+                && step.early
+        })
+}
+
 /// The tooltip of one agent's rows — the values out of the main view: the
 /// cache share, the step counter, the exact context tokens and the live tok/s.
 pub fn pair_tooltip_text(row: &PairAgentRow) -> String {

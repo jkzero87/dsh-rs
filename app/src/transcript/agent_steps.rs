@@ -23,12 +23,16 @@ impl ChatView {
         };
         let agent = step.agent.clone();
         let word = step.word.clone();
+        let early = step.early;
         // The work ahead is the agent's activity on the piece the other
         // agent writes: the line says it works ahead on that piece, so
-        // nobody reads it as writing it. Every other word draws as it
-        // comes.
+        // nobody reads it as writing it. A write that begins early, on top
+        // of the other agent's unfinished work, says it begins early.
+        // Every other word draws as it comes.
         let word = if word == "ahead" {
             "works ahead on".to_string()
+        } else if word == "write" && early {
+            "begins early".to_string()
         } else {
             word
         };

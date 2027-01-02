@@ -3019,3 +3019,176 @@ async fn a_window_resize_settles_the_row_to_the_new_width(
         "the controls row keeps redrawing: the render count never settled"
     );
 }
+
+/// The early-write task: a two-agent turn where one agent begins its
+/// piece early, on top of the other's unfinished work — the dock's task
+/// list row prefixes the title with "early · ". At 1000 px and 1700 px
+/// (the widest size the other tests use) every text stays inside its
+/// cell: the title gives way with an ellipsis and never covers the
+/// letter, the letter never covers the time, the letter and the time
+/// draw whole inside the card, and the early title draws with its
+/// prefix.
+#[gpui_kit::test]
+async fn the_early_row_texts_stay_inside_their_cells(cx: &mut TestAppContext) {
+    const H: f32 = 800.;
+    for w in [1000., 1700.] {
+        let capture = probe();
+        let cap = capture.clone();
+        let (_view, handle) = open_bare_view(cx, w, H, move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.reading_width_pref = None;
+                view.sidebar_width_pref = None;
+                // The narrowest dock: no sidebar, the whole width for the
+                // dock.
+                view.sidebar = false;
+                view.active_state_mut().unwrap().items.push(Item {
+                    kind: ItemKind::User,
+                    text: "hola".into(),
+                    tool: None,
+                    open: false,
+                    approval: None,
+                    changes: None,
+                    time: None,
+                });
+                {
+                    let state = view.active_state_mut().unwrap();
+                    // A two-agent turn: B begins its piece 0 early, on top
+                    // of A's unfinished work, and ends it; A writes piece
+                    // 1 and it keeps running. The early write carries no
+                    // helper of its own — the envelope goes inline.
+                    state.apply(crate::state::AppMsg::Event(agent_pair_env(
+                        100,
+                        "pair/step",
+                        serde_json::json!({
+                            "agent": "B", "task": 0, "title": "Write the early piece",
+                            "step": "write", "started": true, "early": true,
+                        }),
+                    )));
+                    state.apply(crate::state::AppMsg::Event(agent_pair_env(
+                        160_000,
+                        "pair/step",
+                        serde_json::json!({
+                            "agent": "B", "task": 0, "title": "Write the early piece",
+                            "step": "write", "started": false, "early": true,
+                        }),
+                    )));
+                    state.apply(crate::state::AppMsg::Event(agent_pair_step(
+                        100,
+                        "A",
+                        1,
+                        "Write the other piece",
+                        "write",
+                        true,
+                    )));
+                    // The piece times from real epoch milliseconds: B's
+                    // early write is 60 s ("1m 0s"), finished; A's write
+                    // runs 30 s so far.
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .expect("the clock is after the epoch")
+                        .as_millis() as u64;
+                    let early_index = state
+                        .pair_steps
+                        .iter()
+                        .find(|(_, step)| step.word == "write" && step.early)
+                        .map(|(index, _)| *index)
+                        .expect("the early write step");
+                    let early = state.agent_step_mut(early_index).unwrap();
+                    early.start = Some(now_ms - 60_000);
+                    early.end = Some(now_ms);
+                    let write_index = state
+                        .pair_steps
+                        .iter()
+                        .find(|(_, step)| step.word == "write" && !step.early)
+                        .map(|(index, _)| *index)
+                        .expect("the write step");
+                    state.agent_step_mut(write_index).unwrap().start =
+                        Some(now_ms - 30_000);
+                    state.todos = Some(vec![
+                        TodoEntry {
+                            content: "Write the early piece".into(),
+                            status: TodoStatus::InProgress,
+                        },
+                        TodoEntry {
+                            content: "a very long title that must give way with an ellipsis to the letter and the time at the row's right"
+                                .into(),
+                            status: TodoStatus::InProgress,
+                        },
+                    ]);
+                }
+                // The dock draws the unfolded list only.
+                view.active_chat_mut().unwrap().todo_folded = false;
+                view.scroller.update(cx, |s, cx| s.append(1, cx));
+                view
+            })
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let bounds = capture.borrow();
+        let get = |name: &str| -> Bounds<Pixels> {
+            bounds
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no bounds captured for `{name}` at {w} px"))
+        };
+        let card = get("todo-card");
+        for row in 0..2 {
+            let title = get(&format!("todo-row-{row}-title"));
+            let letter = get(&format!("todo-row-{row}-letter"));
+            let time = get(&format!("todo-row-{row}-time"));
+            // The title gives way: its right edge stops before the
+            // letter's left edge — it never covers the letter nor the
+            // time.
+            assert!(
+                f32::from(title.origin.x) + f32::from(title.size.width)
+                    <= f32::from(letter.origin.x) + 0.5,
+                "row {row}: the title covers the letter at {w} px: {title:?} vs {letter:?}"
+            );
+            assert!(
+                f32::from(letter.origin.x) + f32::from(letter.size.width)
+                    <= f32::from(time.origin.x) + 0.5,
+                "row {row}: the letter covers the time at {w} px: {letter:?} vs {time:?}"
+            );
+            // Every text of the row sits fully inside the card; the
+            // letter and the time never shrink.
+            for (el, name) in [(&title, "title"), (&letter, "letter"), (&time, "time")] {
+                assert!(
+                    f32::from(el.origin.x) >= f32::from(card.origin.x)
+                        && f32::from(el.origin.x) + f32::from(el.size.width)
+                            <= f32::from(card.origin.x) + f32::from(card.size.width),
+                    "row {row}: the {name} is cut by the card at {w} px: {el:?} vs {card:?}"
+                );
+            }
+            assert!(
+                f32::from(letter.size.width) > 0. && f32::from(time.size.width) > 0.,
+                "row {row}: the letter or the time collapsed at {w} px"
+            );
+        }
+        // The early row draws its prefix: the title is at least as wide
+        // as "early · Write the early piece" in the row's font (Dosis
+        // semibold, TEXT_SMALL), minus a few px of slack — without the
+        // prefix the title would be narrower.
+        let ts = TextSystem::new(gpui_kit::platform::current_platform(true).text_system());
+        register_embedded_fonts(&ts).expect("the embedded fonts must register");
+        let mut f = font(DOSSIS_FAMILY);
+        f.weight = FontWeight::SEMIBOLD;
+        let id = ts.resolve_font(&f);
+        let mut prefix_w = 0.;
+        for ch in "early · Write the early piece".chars() {
+            let adv = ts
+                .advance(id, crate::theme::TEXT_SMALL, ch)
+                .unwrap_or_else(|e| panic!("cannot measure {ch:?}: {e}"));
+            prefix_w += f32::from(adv.width);
+        }
+        let early_title = get("todo-row-0-title");
+        assert!(
+            f32::from(early_title.size.width) + 4. >= prefix_w,
+            "the early prefix is cut at {w} px: {prefix_w} px of text in {:?} of title",
+            early_title
+        );
+    }
+}
