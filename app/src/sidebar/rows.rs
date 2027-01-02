@@ -217,53 +217,19 @@ pub(crate) fn split_label_prefix(label: &str) -> (Option<String>, String) {
 pub(crate) const SIDEBAR_TITLE_COLUMN_OFFSET: f32 = 64.;
 
 /// The sidebar title's clamp (the sidebar cut task, Juan 2026-12-29): the
-/// title takes at most two lines and breaks between words; when the whole
-/// title does not fit the two lines, it ends with "…". A word wider than
-/// the line is broken between characters — gpui's wrap_line breaks it at
-/// a grapheme boundary when no word boundary fits — so the title still
-/// uses its two lines; a word that fits in a line is never split.
-/// `line_width` is the title column's width and `measure` gives one
-/// character's width in the title's font at the title's size. The walk
-/// sums character advances, which never under-estimates the shaped width,
-/// so a clamped title always fits the two lines it is given.
+/// title takes at most two lines and breaks at gpui's line-break
+/// positions; when the whole title does not fit the two lines, it ends
+/// with "…". One greedy walk over gpui's segments computes both the line
+/// count and the cut, so the cut never breaks where the count did not.
+/// A segment wider than the line is broken between characters — gpui's
+/// wrap_line breaks it at a grapheme boundary when no word boundary fits
+/// — so the title still uses its two lines; a segment that fits in a
+/// line is never split. `line_width` is the title column's width and
+/// `measure` gives one character's width in the title's font at the
+/// title's size. The walk sums character advances, which never
+/// under-estimates the shaped width, so a clamped title always fits the
+/// two lines it is given.
 pub(crate) fn clamp_title(title: &str, line_width: f32, measure: impl Fn(char) -> f32) -> String {
-    // The words with their widths and the width of the whitespace before
-    // each (the separator from the previous word).
-    struct Word<'a> {
-        text: &'a str,
-        width: f32,
-        sep: f32,
-    }
-    let mut words: Vec<Word> = Vec::new();
-    let mut start: Option<usize> = None;
-    let mut width = 0.;
-    let mut sep = 0.;
-    for (ix, ch) in title.char_indices() {
-        if ch.is_whitespace() {
-            if let Some(s) = start.take() {
-                words.push(Word {
-                    text: &title[s..ix],
-                    width,
-                    sep,
-                });
-                width = 0.;
-                sep = 0.;
-            }
-            sep += measure(ch);
-        } else {
-            if start.is_none() {
-                start = Some(ix);
-            }
-            width += measure(ch);
-        }
-    }
-    if let Some(s) = start {
-        words.push(Word {
-            text: &title[s..],
-            width,
-            sep,
-        });
-    }
     // The segments gpui's wrap_line breaks the title into. Its break
     // positions come from icu_segmenter's UAX #14 line segmenter, which
     // allows a break not only at a space but also after characters such as
@@ -271,9 +237,13 @@ pub(crate) fn clamp_title(title: &str, line_width: f32, measure: impl Fn(char) -
     // segments ("tools/" and "think_measure.py"). A break is not allowed
     // before "/" or "." (UAX #14 forbids a break before those), so the
     // space in "Review /home" and in "file): ..." stays glued to what
-    // follows. The count walk below runs over these segments, so a title
-    // gpui breaks inside a space-word is counted the way it is drawn.
-    let mut segs: Vec<Word> = Vec::new();
+    // follows. A segment carries its trailing space as part of its text,
+    // so the walk below needs no separate separator.
+    struct Seg<'a> {
+        text: &'a str,
+        width: f32,
+    }
+    let mut segs: Vec<Seg> = Vec::new();
     let chars: Vec<(usize, char)> = title.char_indices().collect();
     let mut seg_start = 0usize;
     let mut seg_width = 0.;
@@ -290,158 +260,138 @@ pub(crate) fn clamp_title(title: &str, line_width: f32, measure: impl Fn(char) -
         };
         if brk {
             let end = ix + ch.len_utf8();
-            segs.push(Word {
+            segs.push(Seg {
                 text: &title[seg_start..end],
                 width: seg_width,
-                sep: 0.,
             });
             seg_start = end;
             seg_width = 0.;
         }
     }
     if seg_start < title.len() {
-        segs.push(Word {
+        segs.push(Seg {
             text: &title[seg_start..],
             width: seg_width,
-            sep: 0.,
         });
     }
-    // Does the whole title fit the two lines? The walk mirrors gpui's
-    // wrap_line over the segments: a segment wider than the line starts a
-    // fresh line — gpui keeps the segments before it at a break — and is
-    // broken between characters, each piece carrying at most line_width.
+    // One greedy walk over the segments, mirroring gpui's wrap_line: a
+    // segment wider than the line starts a fresh line — gpui keeps the
+    // segments before it at a break — and is broken between characters,
+    // each piece carrying at most line_width. The walk counts the lines
+    // and records where line 1 ends — (segment index, byte offset inside
+    // that segment's text): (si, 0) is the boundary before segment si,
+    // (si, off > 0) is inside segment si — so the cut below breaks at
+    // the very places the count broke.
     let mut lines = 1usize;
     let mut used = 0.;
-    for word in segs.iter() {
-        if word.width > line_width {
+    let mut line1_end: Option<(usize, usize)> = None;
+    for (si, seg) in segs.iter().enumerate() {
+        if seg.width > line_width {
             if used > 0. {
                 lines += 1;
+                used = 0.;
+                if line1_end.is_none() {
+                    line1_end = Some((si, 0));
+                }
             }
             let mut w = 0.;
-            for ch in word.text.chars() {
+            for (jx, ch) in seg.text.char_indices() {
                 let cw = measure(ch);
                 if w > 0. && w + cw > line_width {
                     lines += 1;
                     w = cw;
+                    if line1_end.is_none() {
+                        line1_end = Some((si, jx));
+                    }
                 } else {
                     w += cw;
                 }
             }
             used = w;
+        } else if used + seg.width <= line_width {
+            used += seg.width;
         } else {
-            let need = if used == 0. { word.width } else { word.sep + word.width };
-            if used + need <= line_width {
-                used += need;
-            } else {
-                lines += 1;
-                used = word.width;
+            lines += 1;
+            used = seg.width;
+            if line1_end.is_none() {
+                line1_end = Some((si, 0));
             }
         }
     }
     if lines <= 2 {
         return title.to_string();
     }
-    // The cut. Line 1: the whole words that fit — the same greedy walk.
-    let mut first = 0usize;
-    let mut used = 0.;
-    while first < words.len() {
-        let word = &words[first];
-        let need = if first == 0 { word.width } else { word.sep + word.width };
-        if used + need > line_width {
-            break;
-        }
-        used += need;
-        first += 1;
-    }
+    // The cut from the same breaks: line 1 is what the walk put on its
+    // first line — trailing whitespace trimmed, gpui drops it at a break
+    // — and line 2 continues at the same place with the ellipsis's width
+    // taken off the line (the budget). The pieces of one broken segment
+    // join without a space; whole segments join as they stand — a
+    // segment carries its own trailing space — trimmed at the end.
     let ellipsis_w = measure('…');
     let budget = line_width - ellipsis_w;
-    let mut out = String::new();
-    if first == 0 {
-        // The first word is wider than the line: gpui breaks it between
-        // characters — line 1 keeps its longest character prefix, line 2
-        // the continuation up to the ellipsis, and the words after it
-        // while they fit. The pieces of the broken word join without a
-        // space.
-        let mut w = 0.;
-        let mut w2 = 0.;
-        let mut broken = false;
+    let (cut_seg, cut_off) = line1_end.unwrap_or((0, 0));
+    let l1_end = segs[..cut_seg].iter().map(|s| s.text.len()).sum::<usize>() + cut_off;
+    let mut out = title[..l1_end].trim_end().to_string();
+    let mut second = String::new();
+    let mut used2 = 0.;
+    if cut_off > 0 {
+        // Line 1 ended inside segment cut_seg: its characters continue on
+        // line 2 up to the budget; when the segment ends there, the
+        // segments after it can join while they fit.
         let mut word_ended = true;
-        for ch in words[0].text.chars() {
+        for (_, ch) in segs[cut_seg].text[cut_off..].char_indices() {
             let cw = measure(ch);
-            if !broken {
-                if w == 0. || w + cw <= line_width {
-                    out.push(ch);
-                    w += cw;
-                    continue;
-                }
-                broken = true;
-            }
-            if w2 + cw <= budget {
-                out.push(ch);
-                w2 += cw;
-            } else {
+            if used2 + cw > budget {
                 word_ended = false;
                 break;
             }
+            second.push(ch);
+            used2 += cw;
         }
         if word_ended {
-            // The word ended on line 2: the words after it can join.
-            for word in words[1..].iter() {
-                if word.width > line_width {
+            for seg in segs[cut_seg + 1..].iter() {
+                if seg.width > line_width || used2 + seg.width > budget {
                     break;
                 }
-                let need = word.sep + word.width;
-                if w2 + need > budget {
-                    break;
-                }
-                out.push(' ');
-                out.push_str(word.text);
-                w2 += need;
+                second.push_str(seg.text);
+                used2 += seg.width;
             }
         }
-        out.push('…');
-        return out;
-    }
-    for (k, word) in words[..first].iter().enumerate() {
-        if k > 0 {
-            out.push(' ');
-        }
-        out.push_str(word.text);
-    }
-    // Line 2: the whole words that fit with the ellipsis; when not even
-    // one does, line 2 goes and the ellipsis follows line 1's last word.
-    // A word wider than the line that opens line 2 is broken between
-    // characters: its characters fill line 2 up to the ellipsis.
-    let mut second = String::new();
-    let mut used = 0.;
-    if first < words.len() && words[first].width > line_width {
-        for ch in words[first].text.chars() {
+    } else if cut_seg < segs.len() && segs[cut_seg].width > line_width {
+        // A segment wider than the line that opens line 2 is broken
+        // between characters: its characters fill line 2 up to the
+        // ellipsis.
+        for (_, ch) in segs[cut_seg].text.char_indices() {
             let cw = measure(ch);
-            if used + cw > budget {
+            if used2 + cw > budget {
                 break;
             }
             second.push(ch);
-            used += cw;
+            used2 += cw;
         }
     } else {
-        let mut ix = first;
-        while ix < words.len() {
-            let word = &words[ix];
-            let need = if second.is_empty() { word.width } else { word.sep + word.width };
-            if used + need > budget {
+        // Whole segments fill line 2 while they fit with the ellipsis;
+        // when not even one does, line 2 goes and the ellipsis follows
+        // line 1's last word.
+        let mut ix = cut_seg;
+        while ix < segs.len() {
+            let seg = &segs[ix];
+            if used2 + seg.width > budget {
                 break;
             }
-            if !second.is_empty() {
-                second.push(' ');
-            }
-            second.push_str(word.text);
-            used += need;
+            second.push_str(seg.text);
+            used2 += seg.width;
             ix += 1;
         }
     }
+    let second = second.trim_end();
     if !second.is_empty() {
-        out.push(' ');
-        out.push_str(&second);
+        if cut_off > 0 {
+            out.push_str(second);
+        } else {
+            out.push(' ');
+            out.push_str(second);
+        }
     }
     out.push('…');
     out

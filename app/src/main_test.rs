@@ -225,17 +225,23 @@ fn the_sidebar_title_clamps_to_two_lines_at_a_word_with_an_ellipsis() {
     // line 1 is "ab x" ("y" would overflow), line 2 takes "y z" — the
     // next word ("pq") no longer fits with the ellipsis.
     assert_eq!(clamp_title("ab x y z pq", line, measure), "ab x y z…");
-    // Not even one word of line 2 fits with the ellipsis ("cdef" is 40 px,
-    // the budget is 30): line 2 goes and the ellipsis follows line 1.
-    assert_eq!(clamp_title("ab cdef gh", line, measure), "ab…");
+    // The segment "cdef " is 45 px, wider than the 40 px line, so the
+    // count breaks it between characters (gpui breaks a word wider than
+    // the line at a grapheme boundary) and the cut breaks at the same
+    // place: line 2 takes "cde" up to the ellipsis ("cde…" is 40 px, the
+    // line). The old expectation "ab…" dropped line 2 entirely — the cut
+    // breaking where the count did not.
+    assert_eq!(clamp_title("ab cdef gh", line, measure), "ab cde…");
     // A single word longer than the line is broken between characters:
     // line 1 keeps "abcd", line 2 the continuation up to the ellipsis —
     // "efgh" is 40 px and the budget is 30, so line 2 keeps "efg".
     assert_eq!(clamp_title("abcdefgh ij kl", line, measure), "abcdefg…");
-    // The reported title (Juan 2026-12-29): "Review" is 60 px, wider
-    // than the line, so it breaks between characters — line 1 "Revi",
-    // line 2 the continuation "ew" — and the path that follows no longer
-    // fits with the ellipsis, so the title ends with "…".
+    // The reported title (Juan 2026-12-29): the space stays glued to the
+    // "/" (no break before it), so the first segment is "Review /" (75 px),
+    // wider than the line — the count breaks it between characters: line 1
+    // "Revi", line 2 the continuation "ew" (the "/" no longer fits the
+    // 30 px budget: "ew " is 25) — the segment does not end there, so the
+    // title ends with "…".
     assert_eq!(
         clamp_title(
             "Review /home/jkzero/dsh-rs/crates/dsh-agent/src/main.rs now",
@@ -244,15 +250,21 @@ fn the_sidebar_title_clamps_to_two_lines_at_a_word_with_an_ellipsis() {
         ),
         "Review…"
     );
-    // The same path opening the title: line 1 keeps the first four
-    // characters ("/hom"), line 2 the continuation up to the ellipsis.
+    // The path opening the title: gpui breaks after "/", so "/" is a
+    // segment of its own and line 1 is just "/" (10 px); "home/" (50 px)
+    // is wider than the 40 px line, so the count breaks it between
+    // characters and the cut breaks at the same place: line 2 fills "hom"
+    // up to the ellipsis. gpui draws "/ hom…" as two lines: "/" (with the
+    // space, 15 px) and "hom…" (40 px). The old expectation "/home/j…"
+    // came from the word walk and gpui draws it as three lines ("home/"
+    // does not fit the 40 px line and breaks between characters).
     assert_eq!(
         clamp_title(
             "/home/jkzero/dsh-rs/crates/dsh-agent/src/main.rs now",
             line,
             measure
         ),
-        "/home/j…"
+        "/ hom…"
     );
 }
 
@@ -260,11 +272,14 @@ fn the_sidebar_title_clamps_to_two_lines_at_a_word_with_an_ellipsis() {
 fn the_sidebar_title_clamps_the_reported_title_at_the_sidebar_width() {
     // The reported title (Juan 2026-12-29) at the width of the sidebar: the
     // title column is sidebar_width - SIDEBAR_TITLE_COLUMN_OFFSET wide. The
-    // same fake measure as the test above. clamp_title now counts gpui's
-    // break positions — a break is also allowed after "/", so
-    // "tools/think_measure.py" is two segments, not one word — so it sees
-    // more than two lines and clamps with "…" instead of handing the title
-    // back whole for gpui to wrap past the card.
+    // same fake measure as the test above. The exact clamp, from the one
+    // walk over gpui's segments: "Create " (65) and "tools/" (60) fit line
+    // 1 (125 of 176); "think_measure.py " (165) starts line 2 and the
+    // title runs to five lines, so the cut breaks at the walk's own line-1
+    // break — after "tools/" — and line 2 takes the whole segment (165 of
+    // the 166 px budget) — "(Python " no longer fits. gpui draws the
+    // clamp as two lines: "Create tools/" (125) and "think_measure.py…"
+    // (170, a break after "/" keeps "tools/" whole).
     fn measure(ch: char) -> f32 {
         if ch == ' ' {
             5.
@@ -276,9 +291,10 @@ fn the_sidebar_title_clamps_the_reported_title_at_the_sidebar_width() {
     // theme.rs) less SIDEBAR_TITLE_COLUMN_OFFSET (64, rows.rs) = 176.
     let line = 240. - 64.;
     let title = "Create tools/think_measure.py (Python standard library only, one file): ...";
-    let out = clamp_title(title, line, measure);
-    assert_ne!(out, title, "the title must be clamped, not returned whole");
-    assert!(out.ends_with('…'), "the clamp must end with an ellipsis");
+    assert_eq!(
+        clamp_title(title, line, measure),
+        "Create tools/ think_measure.py…"
+    );
 }
 
 #[test]
