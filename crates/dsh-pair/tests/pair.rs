@@ -2509,7 +2509,7 @@ impl Worker for AheadDone {
         true
     }
 
-    fn ahead(&self, agent: Agent, _copy: &Path, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
+    fn ahead(&self, agent: Agent, _copy: &Path, task: &Task, _stop: &Arc<AtomicBool>) -> Result<Option<String>, String> {
         self.calls.lock().unwrap().push((agent, task.id));
         self.ahead_done.open();
         Ok(Some("ahead text".into()))
@@ -2594,7 +2594,7 @@ impl Worker for AheadCut {
         true
     }
 
-    fn ahead(&self, agent: Agent, _copy: &Path, task: &Task, stop: &AtomicBool) -> Result<Option<String>, String> {
+    fn ahead(&self, agent: Agent, _copy: &Path, task: &Task, stop: &Arc<AtomicBool>) -> Result<Option<String>, String> {
         self.calls.lock().unwrap().push((agent, task.id));
         if task.id == 0 {
             // Block until piece 0's write ends.
@@ -2693,7 +2693,7 @@ impl Worker for AheadNever {
         false
     }
 
-    fn ahead(&self, agent: Agent, _copy: &Path, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
+    fn ahead(&self, agent: Agent, _copy: &Path, task: &Task, _stop: &Arc<AtomicBool>) -> Result<Option<String>, String> {
         self.calls.lock().unwrap().push((agent, task.id));
         Ok(Some("never".into()))
     }
@@ -2758,7 +2758,7 @@ impl Worker for AheadErr {
         true
     }
 
-    fn ahead(&self, _agent: Agent, _copy: &Path, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
+    fn ahead(&self, _agent: Agent, _copy: &Path, task: &Task, _stop: &Arc<AtomicBool>) -> Result<Option<String>, String> {
         self.calls.lock().unwrap().push(task.id);
         Err("ahead failed on purpose".into())
     }
@@ -2830,7 +2830,7 @@ impl Worker for AheadEarly {
         true
     }
 
-    fn ahead(&self, _agent: Agent, _copy: &Path, task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
+    fn ahead(&self, _agent: Agent, _copy: &Path, task: &Task, _stop: &Arc<AtomicBool>) -> Result<Option<String>, String> {
         self.calls.lock().unwrap().push(task.id);
         let mut first = self.first.lock().unwrap();
         if *first {
@@ -2906,7 +2906,7 @@ impl Worker for AheadReal {
         true
     }
 
-    fn ahead(&self, agent: Agent, copy: &Path, task: &Task, stop: &AtomicBool) -> Result<Option<String>, String> {
+    fn ahead(&self, agent: Agent, copy: &Path, task: &Task, stop: &Arc<AtomicBool>) -> Result<Option<String>, String> {
         self.calls.lock().unwrap().push((agent, task.id));
         if task.id == 0 {
             // Block until piece 0's write ends, then the cut is set.

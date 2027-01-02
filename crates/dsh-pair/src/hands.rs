@@ -109,6 +109,18 @@ pub struct Kept {
     pub commits: usize,
     /// The paths those commits changed, with --no-renames.
     pub files: Vec<String>,
+    /// The subjects of those commits, oldest first. The draft of the other
+    /// agent is the start itself, so it is never among them.
+    pub subjects: Vec<String>,
+}
+
+/// What [`Hands::peek`] leaves: the commit the work ahead starts from — the
+/// head of the copy after the draft — and the commit branch main had before
+/// peek, which [`Hands::keep`] brings back whatever the work ahead did.
+#[derive(Debug, Clone)]
+pub struct Peeked {
+    pub start: String,
+    pub main: String,
 }
 
 /// One part of a join: the first `commits` of the `open` commits of one
@@ -319,8 +331,10 @@ impl Hands {
     }
 
     /// Before the work ahead: puts into the agent's copy what the other
-    /// agent has right now, and returns the commit to start from. Err when
-    /// the agent's own copy has uncommitted changes, as show does.
+    /// agent has right now, and returns the commit to start from with the
+    /// commit branch main had before peek, which keep brings back whatever
+    /// the work ahead did. Err when the agent's own copy has uncommitted
+    /// changes, as show does.
     ///
     /// The HEAD of the other copy is fetched and checked out detached in
     /// the agent's copy; on top of it, what the other has not committed —
@@ -330,7 +344,11 @@ impl Hands {
     /// copy at that moment: it is read only, and its index lock is never
     /// taken (`git --no-optional-locks`). A file that disappears while it
     /// is copied is not an error.
-    pub fn peek(&self, agent: Agent) -> Result<String, String> {
+    ///
+    /// Any error that comes once peek has started to change the copy —
+    /// from the checkout on — returns the copy to main, clean, and the
+    /// error still goes out: the agent's next write finds it on main.
+    pub fn peek(&self, agent: Agent) -> Result<Peeked, String> {
         let dir = self.copy(agent);
         let status = git(&dir, &["status", "--porcelain"])?;
         if !status.trim().is_empty() {
@@ -345,67 +363,40 @@ impl Hands {
         // index lock.
         let tip = git(&other, &["--no-optional-locks", "rev-parse", "HEAD"])?;
         let tip = tip.trim().to_string();
+        // The commit branch main had before peek: keep brings it back
+        // whatever the work ahead did to the copy.
+        let main = git(&dir, &["rev-parse", "main"])?.trim().to_string();
         git(&dir, &[OsStr::new("fetch"), other.as_os_str(), OsStr::new(&tip)])?;
-        git(&dir, &["checkout", "--detach", &tip])?;
-        // What the other has not committed, as one commit on top: every
-        // changed, deleted and new file of its status, binary files too;
-        // the ignored ones are not in the status and never come.
-        let status = git(
-            &other,
-            &["--no-optional-locks", "status", "--porcelain", "-uall"],
-        )?;
-        for line in status.lines() {
-            if line.len() < 4 {
-                continue;
+        // From the checkout on the copy changes: any error returns it to
+        // main, clean, and the error goes out as it is.
+        match peek_into(&dir, &other, &tip) {
+            Err(e) => {
+                let _ = git(&dir, &["checkout", "--force", "main"]);
+                let _ = git(&dir, &["clean", "-fd"]);
+                Err(e)
             }
-            let kind = line.as_bytes()[1];
-            let mut path = &line[3..];
-            // A rename reads "old -> new"; the new path is what is left.
-            path = match path.rfind(" -> ") {
-                Some(i) => &path[i + 4..],
-                None => path,
-            };
-            let from = other.join(path);
-            let to = dir.join(path);
-            if kind == b'D' {
-                // Deleted in the other copy: gone here too, when it is here.
-                let _ = std::fs::remove_file(&to);
-                continue;
-            }
-            // A file that disappears while it is copied is not an error.
-            match std::fs::read(&from) {
-                Ok(bytes) => {
-                    if let Some(parent) = to.parent() {
-                        std::fs::create_dir_all(parent)
-                            .map_err(|e| format!("cannot make {}: {e}", parent.display()))?;
-                    }
-                    std::fs::write(&to, bytes)
-                        .map_err(|e| format!("cannot write {}: {e}", to.display()))?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("cannot read {}: {e}", from.display())),
-            }
+            Ok(start) => Ok(Peeked { start, main }),
         }
-        // One commit on top, only when there is something.
-        let status = git(&dir, &["status", "--porcelain"])?;
-        if !status.trim().is_empty() {
-            git(&dir, &["add", "-A"])?;
-            git(&dir, &["commit", "-qm", "the draft of the other agent"])?;
-        }
-        head(&dir)
     }
 
     /// After the work ahead: commits what is uncommitted in the agent's
     /// copy as "half done"; when HEAD is not `start`, saves it as
     /// `refs/ahead/<id>` in that copy and returns the [`Kept`] of the work,
     /// None when nothing changed. Then the copy goes back to main as hide
-    /// does — also when something before it failed.
-    pub fn keep(&self, agent: Agent, id: usize, start: &str) -> Result<Option<Kept>, String> {
+    /// does — also when something before it failed — at the commit main had
+    /// before peek, whatever the work ahead did to the branch: what it
+    /// committed is saved under `refs/ahead/<id>`.
+    pub fn keep(
+        &self,
+        agent: Agent,
+        id: usize,
+        peeked: &Peeked,
+    ) -> Result<Option<Kept>, String> {
         let dir = self.copy(agent);
-        let kept = keep_work(id, start, &dir);
-        // The copy goes back to main whatever keep_work did, as hide does.
-        let hidden = git(&dir, &["checkout", "--force", "main"])
-            .and_then(|_| git(&dir, &["clean", "-fd"]).map(|_| ()));
+        let kept = keep_work(id, &peeked.start, &dir);
+        // The copy goes back to main at the commit main had before peek,
+        // whatever keep_work did, as hide does.
+        let hidden = back_to_main(&dir, &peeked.main);
         match (kept, hidden) {
             (Ok(kept), Ok(())) => Ok(kept),
             (Err(e), _) => Err(e),
@@ -668,6 +659,89 @@ fn agent_dir(agent: Agent) -> &'static str {
     }
 }
 
+/// What [`Hands::peek`] does after the fetch: the detached checkout of the
+/// other's HEAD, the copy of what it has not committed, and the draft
+/// commit. Any Err here is one that comes once peek started to change the
+/// copy: the caller returns the copy to main and gives the Err out.
+fn peek_into(dir: &Path, other: &Path, tip: &str) -> Result<String, String> {
+    git(dir, &["checkout", "--detach", tip])?;
+    // What the other has not committed, as one commit on top: every
+    // changed, deleted and new file of its status, binary files too;
+    // the ignored ones are not in the status and never come. The status
+    // reads with -z, so a name with a space, a quote or an accent comes
+    // whole, and a rename carries its old and its new name.
+    let status = git(
+        &other,
+        &["--no-optional-locks", "status", "--porcelain", "-uall", "-z"],
+    )?;
+    let mut entries = status.split('\0').filter(|e| !e.is_empty());
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry.as_bytes()[0];
+        let y = entry.as_bytes()[1];
+        let path = &entry[3..];
+        if x == b'R' || x == b'C' {
+            // A rename or a copy: with -z the new name comes first and the
+            // old name next. The new one goes in; the old is gone from the
+            // copy.
+            if let Some(old) = entries.next() {
+                copy_file(other, dir, path)?;
+                let _ = std::fs::remove_file(dir.join(old));
+            }
+        } else if x == b'D' || y == b'D' {
+            // Deleted in the other copy, in the index or in the working
+            // tree: gone here too, when it is here.
+            let _ = std::fs::remove_file(dir.join(path));
+        } else {
+            copy_file(other, dir, path)?;
+        }
+    }
+    // One commit on top, only when there is something.
+    let status = git(dir, &["status", "--porcelain"])?;
+    if !status.trim().is_empty() {
+        git(dir, &["add", "-A"])?;
+        git(dir, &["commit", "-qm", "the draft of the other agent"])?;
+    }
+    head(dir)
+}
+
+/// One file of the other's status into the agent's copy. A file that
+/// disappears while it is copied is not an error.
+fn copy_file(other: &Path, dir: &Path, path: &str) -> Result<(), String> {
+    let from = other.join(path);
+    let to = dir.join(path);
+    match std::fs::read(&from) {
+        Ok(bytes) => {
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot make {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&to, bytes).map_err(|e| format!("cannot write {}: {e}", to.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot read {}: {e}", from.display())),
+    }
+}
+
+/// The copy goes back to main at `main`, the commit branch main had before
+/// peek, whatever the work ahead did: when main is checked out it is reset
+/// to that commit, else the branch is moved to it and checked out; then
+/// `git clean -fd`, as hide does. What the work ahead committed is already
+/// saved under `refs/ahead/<id>` by [`keep_work`].
+fn back_to_main(dir: &Path, main: &str) -> Result<(), String> {
+    let branch = git(dir, &["branch", "--show-current"])?;
+    if branch.trim() == "main" {
+        git(dir, &["reset", "--hard", main])?;
+    } else {
+        git(dir, &["branch", "-f", "main", main])?;
+        git(dir, &["checkout", "--force", "main"])?;
+    }
+    git(dir, &["clean", "-fd"])?;
+    Ok(())
+}
+
 /// What [`Hands::keep`] does before bringing the copy back to main: the
 /// uncommitted goes as one commit "half done"; a HEAD that moved from
 /// `start` is saved as `refs/ahead/<id>` and returned as the [`Kept`].
@@ -701,11 +775,20 @@ fn keep_work(id: usize, start: &str, dir: &Path) -> Result<Option<Kept>, String>
             files.push(file.to_string());
         }
     }
+    // The subjects of the commits, oldest first; the draft of the other
+    // agent is the start itself and is never among them.
+    let subjects = git(dir, &["log", "--reverse", "--format=%s", &range])?;
+    let subjects = subjects
+        .lines()
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .collect();
     Ok(Some(Kept {
         start: start.to_string(),
         tip,
         commits,
         files,
+        subjects,
     }))
 }
 

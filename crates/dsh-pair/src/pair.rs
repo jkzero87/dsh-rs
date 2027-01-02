@@ -84,7 +84,7 @@ pub trait Worker: Sync {
     /// the wait ends: this agent gets an order, the run ends or stops, or
     /// the other agent is no longer writing that piece. Return soon after
     /// `stop` is set. Some(text) is what was done ahead; None is nothing.
-    fn ahead(&self, _agent: Agent, _copy: &Path, _task: &Task, _stop: &AtomicBool) -> Result<Option<String>, String> {
+    fn ahead(&self, _agent: Agent, _copy: &Path, _task: &Task, _stop: &Arc<AtomicBool>) -> Result<Option<String>, String> {
         Ok(None)
     }
 }
@@ -974,12 +974,12 @@ fn agent_thread<E>(
                             seconds = 0.0;
                             Err(format!("peek: {e}"))
                         }
-                        Ok(start) => {
+                        Ok(peeked) => {
                             let started = Instant::now();
                             let ahead = worker.ahead(agent, &copy, &task, &stop);
                             seconds = started.elapsed().as_secs_f64();
                             // keep runs whatever ahead returned.
-                            match hands.keep(agent, id, &start) {
+                            match hands.keep(agent, id, &peeked) {
                                 Ok(k) => {
                                     kept = k;
                                     ahead

@@ -1177,7 +1177,7 @@ fn peek_brings_the_commit_changed_deleted_new_and_binary_files_and_no_ignored_on
     let b_status = git(&b, &["status", "--porcelain", "-uall"]);
     let b_head = git(&b, &["rev-parse", "HEAD"]).trim().to_string();
     // A peeks: the other's right-now state comes into A's copy.
-    let start = hands.peek(Agent::A).unwrap();
+    let start = hands.peek(Agent::A).unwrap().start;
     // A's copy is detached on B's HEAD, with the draft commit on top.
     assert_eq!(
         git(&a, &["rev-parse", "HEAD~1"]).trim(),
@@ -1221,7 +1221,7 @@ fn peek_with_nothing_uncommitted_makes_no_draft_commit() {
     write(&b, "only.txt", "only\n");
     add(&b, "only.txt");
     let c_b = commit(&b, "all committed");
-    let start = hands.peek(Agent::A).unwrap();
+    let start = hands.peek(Agent::A).unwrap().start;
     assert_eq!(start, c_b, "the start is the other's HEAD");
     assert_eq!(git(&a, &["rev-parse", "HEAD"]).trim(), c_b);
     assert!(
@@ -1258,15 +1258,15 @@ fn keep_saves_the_commit_and_the_half_done_file_under_refs_ahead_and_returns_the
     write(&b, "b1.txt", "b1\n");
     add(&b, "b1.txt");
     commit(&b, "agent B");
-    let start = hands.peek(Agent::A).unwrap();
+    let peeked = hands.peek(Agent::A).unwrap();
     // The work ahead: a commit of its own and a half done file.
     write(&a, "ahead.txt", "ahead\n");
     add(&a, "ahead.txt");
     commit(&a, "the work ahead");
     write(&a, "half.txt", "half\n");
-    let kept = hands.keep(Agent::A, 3, &start).unwrap();
+    let kept = hands.keep(Agent::A, 3, &peeked).unwrap();
     let kept = kept.expect("something was kept");
-    assert_eq!(kept.start, start);
+    assert_eq!(kept.start, peeked.start);
     assert_eq!(kept.commits, 2, "commits: {}", kept.commits);
     assert!(
         kept.files.contains(&"ahead.txt".to_string()),
@@ -1276,7 +1276,7 @@ fn keep_saves_the_commit_and_the_half_done_file_under_refs_ahead_and_returns_the
     assert!(kept.files.contains(&"half.txt".to_string()));
     // The ref holds the tip: the commit plus the half done file.
     assert_eq!(git(&a, &["rev-parse", "refs/ahead/3"]).trim(), kept.tip);
-    let subjects = git(&a, &["log", "--format=%s", &format!("{start}..refs/ahead/3")]);
+    let subjects = git(&a, &["log", "--format=%s", &format!("{}..refs/ahead/3", peeked.start)]);
     assert!(subjects.contains("the work ahead"), "ref subjects: {subjects}");
     assert!(subjects.contains("half done"), "ref subjects: {subjects}");
     assert_eq!(
@@ -1288,6 +1288,108 @@ fn keep_saves_the_commit_and_the_half_done_file_under_refs_ahead_and_returns_the
     assert_eq!(git(&a, &["branch", "--show-current"]).trim(), "main");
     assert_eq!(git(&a, &["rev-parse", "HEAD"]).trim(), c_a);
     assert!(git(&a, &["status", "--porcelain"]).trim().is_empty());
+}
+
+// Gap a: a peek that fails once it has started to change the copy leaves
+// the copy detached, and the agent's next write cannot run. The copy goes
+// back to main, clean, and the error still goes out. Before the fix the
+// copy stays detached on the other's HEAD and this fails.
+#[test]
+fn peek_error_after_the_checkout_returns_the_copy_to_main_clean() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Temp::new("peek-error");
+    let main_repo = repo(&t, "main");
+    write(&main_repo, "edit.txt", "base\n");
+    add(&main_repo, "edit.txt");
+    commit(&main_repo, "the file");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    identity(&home.join("b"));
+    let a = hands.copy(Agent::A);
+    let b = hands.copy(Agent::B);
+    // B has an uncommitted change it made unreadable: copying it into the
+    // agent's copy fails after the checkout.
+    write(&b, "edit.txt", "changed\n");
+    let path = b.join("edit.txt");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(hands.peek(Agent::A).is_err(), "peek gives the error");
+    // The copy is back on main, clean, so the next write can run.
+    assert_eq!(git(&a, &["branch", "--show-current"]).trim(), "main");
+    assert!(git(&a, &["status", "--porcelain"]).trim().is_empty());
+    // The permission goes back so the temp folder can be removed.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+// Gap b: the work ahead can move branch main of its copy (git checkout main
+// and a commit); that work would enter the line. keep brings main back to
+// the commit it had before peek, whatever was done, and what was committed
+// stays saved under refs/ahead/<id>. Before the fix main stays moved and
+// this fails.
+#[test]
+fn keep_brings_main_back_when_the_work_ahead_moved_it() {
+    let t = Temp::new("keep-main");
+    let main_repo = repo(&t, "main");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    identity(&home.join("a"));
+    identity(&home.join("b"));
+    let a = hands.copy(Agent::A);
+    let b = hands.copy(Agent::B);
+    write(&a, "a1.txt", "a1\n");
+    add(&a, "a1.txt");
+    let c_a = commit(&a, "agent A");
+    write(&b, "b1.txt", "b1\n");
+    add(&b, "b1.txt");
+    commit(&b, "agent B");
+    let peeked = hands.peek(Agent::A).unwrap();
+    assert_eq!(peeked.main, c_a, "main had this commit before peek");
+    // The work ahead moves branch main of its copy and commits there.
+    git(&a, &["checkout", "-q", "main"]);
+    write(&a, "ahead.txt", "ahead\n");
+    add(&a, "ahead.txt");
+    let c_moved = commit(&a, "the moved main");
+    let kept = hands.keep(Agent::A, 7, &peeked).unwrap();
+    assert!(kept.is_some(), "the moved commit is kept");
+    // main is back at the commit it had before peek, and HEAD is on it.
+    assert_eq!(git(&a, &["branch", "--show-current"]).trim(), "main");
+    assert_eq!(git(&a, &["rev-parse", "main"]).trim(), c_a);
+    assert_eq!(git(&a, &["rev-parse", "HEAD"]).trim(), c_a);
+    assert!(git(&a, &["status", "--porcelain"]).trim().is_empty());
+    // What was committed is still saved under refs/ahead/<id>.
+    assert_eq!(git(&a, &["rev-parse", "refs/ahead/7"]).trim(), c_moved);
+}
+
+// Gap c: peek reads the second letter of git status, so a file the other
+// removed with git rm (a staged deletion) or renamed with git mv stays in
+// the copy under its old name, and names with spaces, quotes or accents
+// break the line reading. Before the fix the old names stay and this fails.
+#[test]
+fn peek_brings_git_rm_and_git_mv_and_names_with_spaces_and_accents() {
+    let t = Temp::new("peek-rm-mv");
+    let main_repo = repo(&t, "main");
+    write(&main_repo, "rm.txt", "gone\n");
+    add(&main_repo, "rm.txt");
+    write(&main_repo, "old.txt", "moved\n");
+    add(&main_repo, "old.txt");
+    write(&main_repo, "café notes.txt", "base\n");
+    add(&main_repo, "café notes.txt");
+    commit(&main_repo, "the files");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    identity(&home.join("a"));
+    identity(&home.join("b"));
+    let a = hands.copy(Agent::A);
+    let b = hands.copy(Agent::B);
+    // B: a git rm, a git mv to a name with a space, and an edit of the
+    // accented name.
+    git(&b, &["rm", "-q", "rm.txt"]);
+    git(&b, &["mv", "old.txt", "new mv.txt"]);
+    write(&b, "café notes.txt", "changed\n");
+    hands.peek(Agent::A).unwrap();
+    assert!(!a.join("rm.txt").exists(), "the git rm file stayed");
+    assert!(!a.join("old.txt").exists(), "the git mv old name stayed");
+    assert_eq!(read(&a.join("new mv.txt")), "moved\n");
+    assert_eq!(read(&a.join("café notes.txt")), "changed\n");
 }
 
 #[test]
