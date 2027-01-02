@@ -951,6 +951,43 @@ fn a_commit_already_in_main_joins_done_and_the_next_join_works() {
     assert_eq!(read(&main_repo.join("same.txt")), "same\n");
 }
 
+// The pick of an early write: a commit whose change is already in the line
+// does not stop the pick as empty (--allow-empty --keep-redundant-commits,
+// the way join_parts does), and the commit after it lands on the copy.
+#[test]
+fn pick_early_keeps_a_commit_already_in_the_line_and_picks_the_next() {
+    let t = Temp::new("pick-early-empty");
+    let main_repo = repo(&t, "main");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    for name in ["a", "b", "join"] {
+        identity(&home.join(name));
+    }
+    let a = hands.copy(Agent::A);
+    // The early write's two commits on top of the copy's main: the first
+    // with a change, the second with another.
+    let start = git(&a, &["rev-parse", "HEAD"]).trim().to_string();
+    write(&a, "same.txt", "same\n");
+    add(&a, "same.txt");
+    commit(&a, "same change");
+    write(&a, "new.txt", "new\n");
+    add(&a, "new.txt");
+    let tip = commit(&a, "new change");
+    // The change of the first commit reaches the line: the main repo makes
+    // the same change, and the copy's main comes to it.
+    write(&main_repo, "same.txt", "same\n");
+    add(&main_repo, "same.txt");
+    commit(&main_repo, "same change");
+    let main_now = hands.fetch_main(Agent::A).unwrap();
+    hands.reset(Agent::A, &main_now).unwrap();
+    // The pick: the first commit is empty on top of the line, the second
+    // applies — the pick is clean, and the second change is on the copy.
+    let picked = hands.pick_early(Agent::A, &start, &tip).unwrap();
+    assert_eq!(picked, None, "the pick was {picked:?}");
+    assert_eq!(read(&a.join("new.txt")), "new\n");
+    assert_eq!(read(&a.join("same.txt")), "same\n");
+}
+
 // Fault 2: a join is a list of parts, at most one part per line. Two parts
 // pick their commits in order, run the checks once, and main takes all of it.
 #[test]

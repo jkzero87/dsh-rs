@@ -1816,11 +1816,19 @@ fn early_write(
             )
         }
         Ok(Some(files)) => (settle(&files), write_seconds, wait_seconds),
-        Err(e) => (
-            EarlyOutcome::Fatal(format!("the early pick: {e}")),
-            write_seconds,
-            wait_seconds,
-        ),
+        Err(e) => {
+            // The pick broke in a way the abort cannot cover: the abort ran
+            // in the pick, the copy is reset to the commit it started from,
+            // and the piece goes back as any write (the way of Retried): it
+            // is retried as a normal write. Only an Err of update stays
+            // fatal.
+            let _ = hands.reset(agent, &start.commit);
+            (
+                EarlyOutcome::Retried(format!("the early pick: {e}")),
+                write_seconds,
+                wait_seconds,
+            )
+        }
     }
 }
 

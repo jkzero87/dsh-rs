@@ -484,10 +484,12 @@ impl Hands {
     }
 
     /// The early commits of an early write on top of the line: cherry-pick
-    /// `start..tip` on the branch main of the agent's copy. Ok(None) when
-    /// the pick is clean; Ok(Some(files)) when it conflicted — the files it
-    /// named, the pick aborted, the line left on top of main; Err when the
-    /// pick broke in a way the abort cannot cover.
+    /// `start..tip` on the branch main of the agent's copy, with
+    /// `--allow-empty --keep-redundant-commits`, the way join_parts does: a
+    /// commit whose change is already in main does not stop the pick as
+    /// empty. Ok(None) when the pick is clean; Ok(Some(files)) when it
+    /// conflicted — the files it named, the pick aborted, the line left on
+    /// top of main; Err when the pick broke in a way the abort cannot cover.
     pub fn pick_early(
         &self,
         agent: Agent,
@@ -496,7 +498,12 @@ impl Hands {
     ) -> Result<Option<Vec<String>>, String> {
         let dir = self.copy(agent);
         let range = format!("{start}..{tip}");
-        let args: Vec<String> = vec!["cherry-pick".to_string(), range];
+        let args: Vec<String> = vec![
+            "cherry-pick".to_string(),
+            "--allow-empty".to_string(),
+            "--keep-redundant-commits".to_string(),
+            range,
+        ];
         let out = run(&dir, &args)?;
         if out.status.success() {
             return Ok(None);
