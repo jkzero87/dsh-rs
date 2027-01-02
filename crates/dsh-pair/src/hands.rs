@@ -42,9 +42,36 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// A one-shot gate. The early write waits on it before its peek, so a test
+/// can hold the peek until the other agent's base is capturable.
+#[derive(Default)]
+pub struct Gate {
+    open: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Gate {
+    /// A closed gate.
+    pub fn new() -> Gate {
+        Gate::default()
+    }
+    /// Open it: every wait returns.
+    pub fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+    /// Wait until it is open.
+    pub fn wait(&self) {
+        let mut g = self.open.lock().unwrap();
+        while !*g {
+            g = self.cv.wait(g).unwrap();
+        }
+    }
+}
 
 /// One check a join may run, in order, inside the join copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +164,9 @@ pub struct Part {
 pub struct Hands {
     main_repo: PathBuf,
     home: PathBuf,
+    /// The gate the early write waits on before its peek, when a test has
+    /// armed one; None otherwise, so the peek runs at once.
+    early_gate: Mutex<Option<Arc<Gate>>>,
 }
 
 impl Hands {
@@ -175,12 +205,31 @@ impl Hands {
                 ],
             )?;
         }
-        Ok(Hands { main_repo, home })
+        Ok(Hands {
+            main_repo,
+            home,
+            early_gate: Mutex::new(None),
+        })
     }
 
     /// The copy of one agent: home/a or home/b.
     pub fn copy(&self, agent: Agent) -> PathBuf {
         self.home.join(agent_dir(agent))
+    }
+
+    /// Arm a gate the early write waits on before its peek, and return it so
+    /// the caller can open it. Only the first call arms; later calls return
+    /// the same gate.
+    #[doc(hidden)]
+    pub fn arm_early_gate(&self) -> Arc<Gate> {
+        let mut slot = self.early_gate.lock().unwrap();
+        slot.get_or_insert_with(|| Arc::new(Gate::new())).clone()
+    }
+
+    /// The armed early-peek gate, if any.
+    #[doc(hidden)]
+    pub fn early_gate(&self) -> Option<Arc<Gate>> {
+        self.early_gate.lock().unwrap().clone()
     }
 
     /// Before a write or a fix: fetch origin main, then rebase the open
@@ -211,6 +260,17 @@ impl Hands {
             commit,
             on_top: true,
         })
+    }
+
+    /// What origin main has now, as a commit of this copy: fetch it and
+    /// return its head. The early write with an empty line uses it — there
+    /// is no open commit to rebase, and the copy must sit on what main has
+    /// now before the early commits are picked on top.
+    pub fn fetch_main(&self, agent: Agent) -> Result<String, String> {
+        let dir = self.copy(agent);
+        git(&dir, &["fetch", "origin", "main"])?;
+        let commit = git(&dir, &["rev-parse", "origin/main"])?;
+        Ok(commit.trim().to_string())
     }
 
     /// After a write or a fix: what the line did since start_commit. Err
@@ -393,7 +453,7 @@ impl Hands {
         peeked: &Peeked,
     ) -> Result<Option<Kept>, String> {
         let dir = self.copy(agent);
-        let kept = keep_work(id, &peeked.start, &dir);
+        let kept = keep_work(id, &peeked.start, &dir, "ahead");
         // The copy goes back to main at the commit main had before peek,
         // whatever keep_work did, as hide does.
         let hidden = back_to_main(&dir, &peeked.main);
@@ -402,6 +462,56 @@ impl Hands {
             (Err(e), _) => Err(e),
             (_, Err(e)) => Err(format!("the copy did not go back to main: {e}")),
         }
+    }
+
+    /// After an early write: as [`Hands::keep`], but the work of the piece
+    /// is saved under `refs/early/<id>`, the ref of the early write, and
+    /// the copy goes back to main whatever happened.
+    pub fn keep_early(
+        &self,
+        agent: Agent,
+        id: usize,
+        peeked: &Peeked,
+    ) -> Result<Option<Kept>, String> {
+        let dir = self.copy(agent);
+        let kept = keep_work(id, &peeked.start, &dir, "early");
+        let hidden = back_to_main(&dir, &peeked.main);
+        match (kept, hidden) {
+            (Ok(kept), Ok(())) => Ok(kept),
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(format!("the copy did not go back to main: {e}")),
+        }
+    }
+
+    /// The early commits of an early write on top of the line: cherry-pick
+    /// `start..tip` on the branch main of the agent's copy. Ok(None) when
+    /// the pick is clean; Ok(Some(files)) when it conflicted — the files it
+    /// named, the pick aborted, the line left on top of main; Err when the
+    /// pick broke in a way the abort cannot cover.
+    pub fn pick_early(
+        &self,
+        agent: Agent,
+        start: &str,
+        tip: &str,
+    ) -> Result<Option<Vec<String>>, String> {
+        let dir = self.copy(agent);
+        let range = format!("{start}..{tip}");
+        let args: Vec<String> = vec!["cherry-pick".to_string(), range];
+        let out = run(&dir, &args)?;
+        if out.status.success() {
+            return Ok(None);
+        }
+        let files = git(&dir, &["diff", "--name-only", "--diff-filter=U"])?;
+        let files: Vec<String> = files
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let _ = run(&dir, &["cherry-pick", "--abort"]);
+        if files.is_empty() {
+            return Err(fail_text(&args, &out));
+        }
+        Ok(Some(files))
     }
 
     /// Before a write whose piece the other agent worked ahead on: fetch
@@ -755,10 +865,11 @@ fn back_to_main(dir: &Path, main: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What [`Hands::keep`] does before bringing the copy back to main: the
-/// uncommitted goes as one commit "half done"; a HEAD that moved from
-/// `start` is saved as `refs/ahead/<id>` and returned as the [`Kept`].
-fn keep_work(id: usize, start: &str, dir: &Path) -> Result<Option<Kept>, String> {
+/// What [`Hands::keep`] and [`Hands::keep_early`] do before bringing the
+/// copy back to main: the uncommitted goes as one commit "half done"; a
+/// HEAD that moved from `start` is saved as `refs/<kind>/<id>` — "ahead" or
+/// "early" — and returned as the [`Kept`].
+fn keep_work(id: usize, start: &str, dir: &Path, kind: &str) -> Result<Option<Kept>, String> {
     // What the work ahead left uncommitted goes as one commit.
     let status = git(dir, &["status", "--porcelain"])?;
     if !status.trim().is_empty() {
@@ -769,7 +880,7 @@ fn keep_work(id: usize, start: &str, dir: &Path) -> Result<Option<Kept>, String>
     if tip == start {
         return Ok(None);
     }
-    let name = format!("refs/ahead/{id}");
+    let name = format!("refs/{kind}/{id}");
     git(dir, &["update-ref", &name, &tip])?;
     let range = format!("{start}..HEAD");
     let count = git(dir, &["rev-list", "--count", &range])?;

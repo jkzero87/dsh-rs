@@ -14,6 +14,22 @@
 //! again, and the checks decide. The second time for the same task, the run
 //! stops. When update gives on_top false, the run stops: it needs a person.
 //!
+//! An early write: when [`Worker::writes_early`] is true, a free agent may
+//! start for real a Ready piece whose needs are done or are being written
+//! by the other agent; the agent that begins the piece keeps it and the
+//! piece is never cut. When its worker ends, the agent waits on the condvar
+//! until every piece the piece is built on is Joined or closed. No two waits
+//! can hold each other: the base of a piece is fixed when it starts — the
+//! piece the other agent was writing then, and the entries of its line then
+//! — and every piece of a base was started before the piece itself, since
+//! the other agent's writing and its line were there before the start. A
+//! wait ends when its piece is Joined or closed, and joins run the whole
+//! time: the waiting thread holds no lock, and the join thread waits for no
+//! agent's wait but the busy rules, which follow the same start order. So
+//! the waits follow the order in which pieces were started: a piece waits
+//! only for earlier pieces, never for a later one, and no cycle of waits
+//! forms. The stop of the run ends every wait.
+//!
 //! The join thread takes the parts of [`join_parts`] — the longest start of
 //! every line whose agent is not busy, the lower first id first — and turns
 //! their entries into commits (count, open, tip). A join that could start
@@ -49,7 +65,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::hands::{Check, Hands, Joined, Kept, Part};
+use crate::hands::{Check, Hands, Joined, Kept, Part, Start};
 use crate::{Agent, Board, Join, Order, State, Task};
 
 /// What the model behind a pair does. The three calls block: the loop runs
@@ -89,6 +105,34 @@ pub trait Worker: Sync {
     /// `stop` is set. Some(text) is what was done ahead; None is nothing.
     fn ahead(&self, _agent: Agent, _copy: &Path, _task: &Task, _stop: &Arc<AtomicBool>) -> Result<Option<String>, String> {
         Ok(None)
+    }
+
+    /// True when the agent that begins a piece keeps it: a free agent may
+    /// start for real a Ready piece that shares files with the open work of
+    /// the other agent, when all its needs are done or are being written by
+    /// the other; the piece is then Writing with this writer, as any write,
+    /// and it is never cut. False by default: the work ahead stays as it is.
+    fn writes_early(&self) -> bool {
+        false
+    }
+
+    /// Settles an early write that could not land clean: the copy is on its
+    /// updated main — the line of the agent on top of what main has now,
+    /// without the early commits — and the early commits are reachable
+    /// under `refs/early/<id>`. `conflict` are the files the cherry-pick
+    /// named when it conflicted, empty when a piece the piece was built on
+    /// ended Stuck. What the worker commits here is the piece. The default
+    /// body returns Err, and an Err follows the way of a failed write: the
+    /// piece is tried again, as a normal write.
+    fn settle(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _kept: &Kept,
+        _conflict: &[String],
+    ) -> Result<String, String> {
+        Err("the worker cannot settle an early write".to_string())
     }
 }
 
@@ -168,6 +212,36 @@ pub struct AheadRecord {
     pub same: bool,
 }
 
+/// How an early write landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Land {
+    /// The cherry-pick of the early commits was clean: the piece went to
+    /// its join as any piece, and the checks decide.
+    Clean,
+    /// The cherry-pick conflicted, or a piece it was built on ended Stuck:
+    /// [`Worker::settle`] committed there, and its commit is the piece.
+    Settled,
+    /// Settle returned Err: the piece was tried again, as a normal write.
+    Retried,
+}
+
+/// One early write: the agent that began the piece, the id of the piece,
+/// the seconds of its write, the seconds of its wait for the base, and how
+/// it landed.
+#[derive(Debug, Clone)]
+pub struct EarlyRecord {
+    /// The agent that began the piece.
+    pub agent: Agent,
+    /// The id of the piece it began.
+    pub id: usize,
+    /// The seconds of its write step.
+    pub write_seconds: f64,
+    /// The seconds it waited for the pieces it was built on.
+    pub wait_seconds: f64,
+    /// How it landed.
+    pub land: Land,
+}
+
 /// What the run ends with: the board, how many joins, reviews and fixes
 /// ran, the time of each agent, what each check ended with, and the reason
 /// when the run stopped.
@@ -192,6 +266,9 @@ pub struct Summary {
     /// One record for each call of [`Worker::ahead`], in the order the calls
     /// ended. Empty when no agent works ahead.
     pub ahead: Vec<AheadRecord>,
+    /// One record for each early write, in the order the early writes
+    /// landed. Empty when no agent writes early.
+    pub early: Vec<EarlyRecord>,
     /// The id and the word of the answer for each piece that was written
     /// after a work ahead on it and whose answer ends with an `AHEAD:`
     /// line: the word after it — "all", "part" or "nothing" — in piece
@@ -262,6 +339,11 @@ struct Shared {
     /// Per agent: true from the start to the end of a Write step; unlike
     /// `busy`, it is not lifted when the update leaves the line on top.
     writing: [bool; 2],
+    /// Per agent: true while its thread waits in step 3 of an early write,
+    /// for the pieces the piece is built on. An agent in this wait needs the
+    /// joins to run to make progress, so the join thread does not hold a
+    /// join on `join_waits` while any agent is here.
+    early_waiting: [bool; 2],
     /// Per agent: the count of a single-part join that ended Red while the
     /// agent was writing another piece or its line had more entries; 0 when
     /// no count is held.
@@ -313,6 +395,7 @@ impl Shared {
             joins_running: [0, 0],
             busy: [false, false],
             writing: [false, false],
+            early_waiting: [false, false],
             held: [0, 0],
             ahead_done: [Vec::new(), Vec::new()],
             ahead_now: [None, None],
@@ -385,6 +468,15 @@ enum Step {
         task: Task,
         same: bool,
     },
+    /// An early write: the agent began a Ready piece for real and keeps it.
+    /// `base` is what the piece is built on — the piece the other agent was
+    /// writing and the entries of its line that were not joined yet, when
+    /// the early write started.
+    Early {
+        id: usize,
+        task: Task,
+        base: Vec<usize>,
+    },
 }
 
 /// What a write or a fix ended with.
@@ -407,6 +499,34 @@ enum Outcome {
     Bad(String),
     /// The hands broke in a way a retry cannot fix: the run stops.
     Fatal(String),
+}
+
+/// What an early write ended with, and the seconds of its write and of its
+/// wait for the base. The landing of the record rides in [`Land`].
+type EarlyWriteResult = (EarlyOutcome, f64, f64);
+
+/// What an early write ended with.
+enum EarlyOutcome {
+    /// The piece is written: the new tip and what the commits touched. An
+    /// early write has no delivery, so it carries no answer.
+    Ok {
+        commits: usize,
+        files: Vec<String>,
+        head: String,
+        land: Land,
+    },
+    /// The worker committed nothing: as any write, nothing to change.
+    NoCommit(String),
+    /// The worker failed, or either left uncommitted files: the copy was
+    /// reset to the commit the step started from.
+    Bad(String),
+    /// Settle returned Err: the piece is tried again, as a normal write.
+    Retried(String),
+    /// The hands broke in a way a retry cannot fix: the run stops.
+    Fatal(String),
+    /// The run stopped while the agent waited for the base: the step ends
+    /// without landing.
+    Stopped,
 }
 
 /// The name of an agent, in a reason or an event line.
@@ -572,9 +692,12 @@ pub fn run(
     // The records of the work-ahead calls, one per call, in the order the
     // calls ended.
     let ahead = Mutex::new(Vec::new());
+    // The records of the early writes, one per early write, in the order
+    // the early writes landed.
+    let early = Mutex::new(Vec::new());
     thread::scope(|s| {
-        s.spawn(|| agent_thread(Agent::A, hands, worker, &lock, &cv, &record, &ahead));
-        s.spawn(|| agent_thread(Agent::B, hands, worker, &lock, &cv, &record, &ahead));
+        s.spawn(|| agent_thread(Agent::A, hands, worker, &lock, &cv, &record, &ahead, &early));
+        s.spawn(|| agent_thread(Agent::B, hands, worker, &lock, &cv, &record, &ahead, &early));
         s.spawn(|| join_thread(hands, checks, limit, &lock, &cv, &record));
     });
     let (times, pieces) = {
@@ -582,6 +705,7 @@ pub fn run(
         (timer.finish(), timer.pieces())
     };
     let ahead = ahead.into_inner().expect("no thread is left to push a record");
+    let early = early.into_inner().expect("no thread is left to push a record");
     // The scope joined all threads: the lock is free and no thread holds it.
     let Shared {
         board,
@@ -622,6 +746,7 @@ pub fn run(
         times,
         pieces,
         ahead,
+        early,
         ahead_used,
         checks,
         set_aside,
@@ -651,6 +776,14 @@ fn held_wait(agent: Agent, st: &Shared) -> bool {
                 ps.len() == 1 && ps[0].agent == agent && ps[0].count <= st.held[agent.index()]
             })
             .unwrap_or(false)
+}
+
+/// True when the join thread should hold a join: the board says the join
+/// waits while both agents have work, and no agent sits in the base wait of
+/// an early write. An agent in that wait (step 3) needs the joins to run to
+/// make progress, so the hold is lifted while any agent is there.
+fn join_waits_shared(st: &Shared) -> bool {
+    st.board.join_waits() && !st.early_waiting[0] && !st.early_waiting[1]
 }
 
 /// The piece this agent works ahead on now, with whether the piece was
@@ -719,6 +852,11 @@ fn stop_ahead(st: &Shared, agent: Agent, other: Agent, id: usize, same: bool) ->
     }
 }
 
+/// True while a piece of the base is still open: the wait ends when ALL are closed.
+fn base_open(states: &[State]) -> bool {
+    states.iter().any(|s| !matches!(s, State::Joined | State::NoChange | State::Stuck))
+}
+
 /// One agent thread: orders from the board, work from the worker.
 fn agent_thread<E>(
     agent: Agent,
@@ -728,6 +866,7 @@ fn agent_thread<E>(
     cv: &Condvar,
     on_event: &E,
     ahead: &Mutex<Vec<AheadRecord>>,
+    early: &Mutex<Vec<EarlyRecord>>,
 ) where
     E: Fn(&Event) + Sync,
 {
@@ -749,6 +888,36 @@ fn agent_thread<E>(
                         // is writing: take it and work ahead, once per piece.
                         if let Some((id, same)) = ahead_piece(&st, agent, worker) {
                             st.ahead_done[agent.index()].push(id);
+                            // Form a with writes_early: the agent that
+                            // begins the piece keeps it. The board starts
+                            // it for real; the base of the piece is kept
+                            // with the step. No work ahead, no cut.
+                            if !same && worker.writes_early() {
+                                st.board
+                                    .start_early(agent, id)
+                                    .expect("ahead_piece chose a Ready piece");
+                                st.running += 1;
+                                st.busy[agent.index()] = true;
+                                st.writing[agent.index()] = true;
+                                let other = agent.other();
+                                let mut base: Vec<usize> = (0..st.board.len())
+                                    .filter(|&t| {
+                                        st.board.state(t) == State::Writing
+                                            && st.board.writer(t) == Some(other)
+                                    })
+                                    .collect();
+                                base.extend(
+                                    st.entries[other.index()]
+                                        .iter()
+                                        .map(|(t, _)| *t),
+                                );
+                                cv.notify_all();
+                                break Step::Early {
+                                    id,
+                                    task: st.board.task(id).clone(),
+                                    base,
+                                };
+                            }
                             st.ahead_now[agent.index()] = Some(id);
                             cv.notify_all();
                             break Step::Ahead {
@@ -1166,6 +1335,96 @@ fn agent_thread<E>(
                     cv.notify_all();
                 });
             }
+            Step::Early { id, task, base } => {
+                // The early write: peek puts in the copy what the other
+                // agent has now, the worker writes the piece there, and keep
+                // saves its commits under refs/early/<id>. Then the agent
+                // waits for the pieces the piece is built on, brings the
+                // copy back to its line, and picks the early commits on top;
+                // the checks and the settle decide. Busy is up while peek
+                // runs — the other agent must not peek a copy that is
+                // changing — down while the worker writes, so the finished
+                // entries of this line can join, and up again from keep on.
+                on_event(&Event {
+                    agent,
+                    what: What::Write,
+                    started: true,
+                    id,
+                    title: task.title.clone(),
+                    joined: Vec::new(),
+                });
+                let (outcome, write_seconds, wait_seconds) =
+                    early_write(agent, hands, worker, &task, id, &base, lock, cv);
+                // The landing of the record: clean, settled or retried.
+                let land = match &outcome {
+                    EarlyOutcome::Ok { land, .. } => Some(*land),
+                    EarlyOutcome::Retried(_) => Some(Land::Retried),
+                    _ => None,
+                };
+                {
+                    let mut st = lock.lock().unwrap();
+                    st.running -= 1;
+                    st.busy[agent.index()] = false;
+                    st.writing[agent.index()] = false;
+                    match outcome {
+                        EarlyOutcome::Ok {
+                            commits,
+                            files,
+                            head,
+                            ..
+                        } => {
+                            st.entries[agent.index()].push((id, commits));
+                            st.tips[agent.index()] = Some(head);
+                            st.board
+                                .written(id, files)
+                                .expect("a Writing task closes");
+                        }
+                        EarlyOutcome::NoCommit(answer) => {
+                            if st.fails[id] == 0 {
+                                fail(
+                                    &mut st,
+                                    agent,
+                                    id,
+                                    &task.title,
+                                    &match answer_summary(&answer) {
+                                        Some(line) => {
+                                            format!("the worker left no commit; it said: {line}")
+                                        }
+                                        None => "the worker left no commit".to_string(),
+                                    },
+                                );
+                            } else {
+                                st.board
+                                    .no_change(id)
+                                    .expect("a Writing task closes");
+                                st.no_change.push((id, answer_summary(&answer)));
+                            }
+                        }
+                        EarlyOutcome::Bad(why) => fail(&mut st, agent, id, &task.title, &why),
+                        EarlyOutcome::Retried(why) => fail(&mut st, agent, id, &task.title, &why),
+                        EarlyOutcome::Fatal(why) => st.stop = Some(why),
+                        EarlyOutcome::Stopped => {}
+                    }
+                }
+                if let Some(land) = land {
+                    early.lock().unwrap().push(EarlyRecord {
+                        agent,
+                        id,
+                        write_seconds,
+                        wait_seconds,
+                        land,
+                    });
+                }
+                on_event(&Event {
+                    agent,
+                    what: What::Write,
+                    started: false,
+                    id,
+                    title: task.title,
+                    joined: Vec::new(),
+                });
+                cv.notify_all();
+            }
         }
     }
 }
@@ -1284,6 +1543,271 @@ fn write_or_fix(
         files: work.files,
         head: work.head,
         answer: answer.clone(),
+    }
+}
+
+/// The early write, with the lock released: peek puts in the copy what the
+/// other agent has now, the worker writes the piece there, and keep saves
+/// its commits under `refs/early/<id>`. Then the agent waits on the condvar
+/// until every piece the piece is built on is Joined or closed, brings the
+/// copy back to its line, and picks the early commits on top. Busy is up
+/// while peek runs — the other agent must not peek a copy that is changing
+/// — down while the worker writes, so the finished entries of this line can
+/// join, and up again from keep on, so no join of this line runs while the
+/// line is updated and the pick changes the copy. Returns the outcome and
+/// the seconds of the write and of the wait for the base.
+#[allow(clippy::too_many_arguments)]
+fn early_write(
+    agent: Agent,
+    hands: &Hands,
+    worker: &dyn Worker,
+    task: &Task,
+    id: usize,
+    base: &[usize],
+    lock: &Mutex<Shared>,
+    cv: &Condvar,
+) -> EarlyWriteResult {
+    let copy = hands.copy(agent);
+    // A test may arm a gate here: the peek waits until it is open, so the
+    // other agent's base is capturable when the peek runs.
+    if let Some(gate) = hands.early_gate() {
+        gate.wait();
+    }
+    let peeked = match hands.peek(agent) {
+        Ok(p) => p,
+        Err(e) => return (EarlyOutcome::Bad(format!("peek: {e}")), 0.0, 0.0),
+    };
+    // The copy is captured: the agent is no longer writing it. Busy goes
+    // down so the finished entries of this line can join while the worker
+    // writes; it goes back up before keep_early, and the end of the step
+    // lowers both again.
+    {
+        let mut st = lock.lock().unwrap();
+        st.busy[agent.index()] = false;
+        cv.notify_all();
+    }
+    let write_started = Instant::now();
+    let answer = match worker.write(agent, &copy, task, None) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = hands.reset(agent, &peeked.main);
+            return (
+                EarlyOutcome::Bad(format!("the worker failed: {e}")),
+                write_started.elapsed().as_secs_f64(),
+                0.0,
+            );
+        }
+    };
+    let write_seconds = write_started.elapsed().as_secs_f64();
+    // The pick changes the copy again: busy up from here on, so no join of
+    // this line runs while the line is updated and the pick changes it.
+    {
+        let mut st = lock.lock().unwrap();
+        st.busy[agent.index()] = true;
+        cv.notify_all();
+    }
+    let kept = match hands.keep_early(agent, id, &peeked) {
+        Ok(k) => k,
+        Err(e) => {
+            let _ = hands.reset(agent, &peeked.main);
+            return (EarlyOutcome::Bad(format!("keep: {e}")), write_seconds, 0.0);
+        }
+    };
+    let Some(kept) = kept else {
+        // The worker committed nothing: as any write, nothing to change.
+        return (EarlyOutcome::NoCommit(answer), write_seconds, 0.0);
+    };
+    // The copy is back on main and clean: a join of this line may run while
+    // the agent waits for the base, so busy is lifted for the wait — and so
+    // is writing, since the agent is waiting, not writing: the other agent's
+    // work ahead does not fire on this piece while it waits. Both go back up
+    // for step 4, which changes the copy again.
+    {
+        let mut st = lock.lock().unwrap();
+        st.busy[agent.index()] = false;
+        st.writing[agent.index()] = false;
+        cv.notify_all();
+    }
+    // The wait: until every piece the piece is built on is Joined or closed,
+    // or the run stops. Joins run the whole time — the lock is released and
+    // the join thread does not hold a join while an agent is in this wait.
+    let wait_started = Instant::now();
+    let stopped = {
+        let mut st = lock.lock().unwrap();
+        st.early_waiting[agent.index()] = true;
+        cv.notify_all();
+        st = cv
+            .wait_while(st, |st| {
+                st.stop.is_none()
+                    && base_open(&base.iter().map(|n| st.board.state(*n)).collect::<Vec<State>>())
+            })
+            .expect("a thread panicked while holding the lock");
+        st.early_waiting[agent.index()] = false;
+        st.stop.is_some()
+    };
+    let wait_seconds = wait_started.elapsed().as_secs_f64();
+    cv.notify_all();
+    if stopped {
+        return (EarlyOutcome::Stopped, write_seconds, wait_seconds);
+    }
+    // Step 4 changes the copy: busy and writing again, so no join of this
+    // line runs while the line is updated and the early commits are picked
+    // on top, and the other agent's work ahead does not fire meanwhile.
+    {
+        let mut st = lock.lock().unwrap();
+        st.busy[agent.index()] = true;
+        st.writing[agent.index()] = true;
+        cv.notify_all();
+    }
+    let stuck_base = {
+        let st = lock.lock().unwrap();
+        base.iter().any(|n| st.board.state(*n) == State::Stuck)
+    };
+    // The line on top of what main has now, as before any write. The busy
+    // flag stays up: no join of this line runs while the pick changes it.
+    let open = {
+        let mut st = lock.lock().unwrap();
+        while st.joins_running[agent.index()] > 0 {
+            st = cv
+                .wait_while(st, |st| st.joins_running[agent.index()] > 0)
+                .expect("a thread panicked while holding the lock");
+        }
+        st.open_commits(agent)
+    };
+    // The line on top of what main has now, as before any write. With no
+    // open commit the rebase has nothing to replay and the copy stays
+    // where it was — behind main — so the copy is brought to what main has
+    // now and the line reset to it, and the early commits are picked on
+    // top of main.
+    let start = if open == 0 {
+        let commit = match hands.fetch_main(agent) {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    EarlyOutcome::Fatal(format!("update: {e}")),
+                    write_seconds,
+                    wait_seconds,
+                )
+            }
+        };
+        if let Err(e) = hands.reset(agent, &commit) {
+            return (
+                EarlyOutcome::Fatal(format!("update: {e}")),
+                write_seconds,
+                wait_seconds,
+            );
+        }
+        Start {
+            commit,
+            on_top: true,
+        }
+    } else {
+        match hands.update(agent, open) {
+            Err(e) => {
+                return (
+                    EarlyOutcome::Fatal(format!("update: {e}")),
+                    write_seconds,
+                    wait_seconds,
+                )
+            }
+            Ok(s) if !s.on_top => {
+                return (
+                    EarlyOutcome::Fatal(format!(
+                        "the line of {} needs a person: the rebase conflicted",
+                        word(agent)
+                    )),
+                    write_seconds,
+                    wait_seconds,
+                );
+            }
+            Ok(s) => s,
+        }
+    };
+    // The settle: what the worker commits on the updated line is the piece.
+    let settle = |conflict: &[String]| -> EarlyOutcome {
+        match worker.settle(agent, &copy, task, &kept, conflict) {
+            Ok(answer) => {
+                let work = match hands.work(agent, &start.commit) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        let _ = hands.reset(agent, &start.commit);
+                        return EarlyOutcome::Bad(format!("the work after the settle: {e}"));
+                    }
+                };
+                if work.commits == 0 && work.left.is_empty() {
+                    EarlyOutcome::NoCommit(answer)
+                } else if !work.left.is_empty() {
+                    let _ = hands.reset(agent, &start.commit);
+                    EarlyOutcome::Bad(format!(
+                        "the settle left uncommitted files: {}",
+                        work.left.join(", ")
+                    ))
+                } else {
+                    EarlyOutcome::Ok {
+                        commits: work.commits,
+                        files: work.files,
+                        head: work.head,
+                        land: Land::Settled,
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = hands.reset(agent, &start.commit);
+                EarlyOutcome::Retried(format!("the settle failed: {e}"))
+            }
+        }
+    };
+    if stuck_base {
+        // A piece the piece was built on ended Stuck: settle without a pick.
+        return (settle(&[]), write_seconds, wait_seconds);
+    }
+    let picked = hands.pick_early(agent, &kept.start, &kept.tip);
+    match picked {
+        Ok(None) => {
+            // Clean: the piece is written, as any piece, and goes to its
+            // join; the checks decide.
+            let work = match hands.work(agent, &start.commit) {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = hands.reset(agent, &start.commit);
+                    return (
+                        EarlyOutcome::Bad(format!("the work after the pick: {e}")),
+                        write_seconds,
+                        wait_seconds,
+                    );
+                }
+            };
+            if !work.left.is_empty() {
+                let _ = hands.reset(agent, &start.commit);
+                return (
+                    EarlyOutcome::Bad(format!(
+                        "the worker left uncommitted files: {}",
+                        work.left.join(", ")
+                    )),
+                    write_seconds,
+                    wait_seconds,
+                );
+            }
+            if work.commits == 0 {
+                return (EarlyOutcome::NoCommit(answer), write_seconds, wait_seconds);
+            }
+            (
+                EarlyOutcome::Ok {
+                    commits: work.commits,
+                    files: work.files,
+                    head: work.head,
+                    land: Land::Clean,
+                },
+                write_seconds,
+                wait_seconds,
+            )
+        }
+        Ok(Some(files)) => (settle(&files), write_seconds, wait_seconds),
+        Err(e) => (
+            EarlyOutcome::Fatal(format!("the early pick: {e}")),
+            write_seconds,
+            wait_seconds,
+        ),
     }
 }
 
@@ -1668,13 +2192,14 @@ fn join_thread<E>(
                 match join_parts(&st) {
                     // A join that could start now waits while both agents
                     // have work; it runs as soon as one agent is idle or
-                    // another piece needs it.
-                    Some(_) if st.board.join_waits() => {
+                    // another piece needs it — or an agent sits in the base
+                    // wait of an early write, which needs this join.
+                    Some(_) if join_waits_shared(&st) => {
                         st = cv
                             .wait_while(st, |st| {
                                 st.stop.is_none()
                                     && join_parts(st).is_some()
-                                    && st.board.join_waits()
+                                    && join_waits_shared(st)
                             })
                             .expect("a thread panicked while holding the lock");
                     }
@@ -1944,5 +2469,16 @@ mod tests {
         // No agent busy: take.
         assert_eq!(retry_line(Agent::A, [false, false]), Retry::Take);
         assert_eq!(retry_line(Agent::B, [false, false]), Retry::Take);
+    }
+
+    /// The base-open predicate: the wait ends when every piece is closed.
+    #[test]
+    fn base_open_is_true_while_any_piece_is_open() {
+        // One open piece: the base is open.
+        assert!(base_open(&[State::Joined, State::ToJoin]));
+        // Every piece closed: the base is not open.
+        assert!(!base_open(&[State::Joined, State::Stuck, State::NoChange]));
+        // No piece: the base is not open.
+        assert!(!base_open(&[]));
     }
 }

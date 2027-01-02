@@ -1108,8 +1108,9 @@ pub fn build_final_text(
     // ready, cut, nothing, failed with its reason — the subjects of the
     // commits Kept saved, and what the writer of the piece did with it:
     // used all, part, nothing or not said; "not delivered" when the work
-    // ahead was on a piece that was being written at the same time. No
-    // line when the list is empty.
+    // ahead was on a piece that was being written at the same time;
+    // "nothing kept" when the work ahead kept nothing. No line when the
+    // list is empty.
     let ahead_lines: Vec<String> = summary
         .ahead
         .iter()
@@ -1134,6 +1135,10 @@ pub fn build_final_text(
             }
             let used = if rec.same {
                 "not delivered".to_string()
+            } else if rec.kept.is_none() {
+                // The work ahead kept nothing: there is nothing it could be
+                // used for, so the line says so instead of "used: not said".
+                "nothing kept".to_string()
             } else {
                 match summary
                     .ahead_used

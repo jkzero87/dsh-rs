@@ -427,6 +427,22 @@ impl Board {
         Ok(())
     }
 
+    /// Starts `id` as an early write of `agent`: the piece is Ready and
+    /// nobody has started it, and it becomes Writing with this agent the
+    /// writer. The base of the early write — what the piece is built on —
+    /// is kept by the pair, not here.
+    pub fn start_early(&mut self, agent: Agent, id: usize) -> Result<(), BoardError> {
+        if self.states[id] != State::Ready {
+            return Err(BoardError::State {
+                id,
+                state: self.states[id],
+            });
+        }
+        self.states[id] = State::Writing;
+        self.writers[id] = Some(agent);
+        Ok(())
+    }
+
     /// Closes a writing: the files also get what it really touched, the id
     /// goes to the end of its writer's line, and the task is ToReview, or
     /// ToJoin when review is false.
