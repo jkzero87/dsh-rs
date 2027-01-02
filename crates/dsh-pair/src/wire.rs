@@ -14,14 +14,17 @@ pub enum OutLine {
     Plan(serde_json::Value),
     /// One step line: the agent that does the step (`"A"` or `"B"`), the
     /// task id, its title, the word of the step (`write`, `review`,
-    /// `fix`, `join`, as [`crate::pair::What::word`] gives) and whether
-    /// the step started or ended.
+    /// `fix`, `join`, as [`crate::pair::What::word`] gives), whether the
+    /// step started or ended, and whether the step is an early write: the
+    /// agent began the piece on top of the unfinished work of the other
+    /// one. The JSON carries `"early": true` only when it is true.
     Step {
         agent: &'static str,
         task: usize,
         title: String,
         step: &'static str,
         started: bool,
+        early: bool,
     },
     /// One frame of an agent, verbatim: the agent, the task it is about
     /// (null while planning), and the frame JSON as it came.
@@ -47,14 +50,23 @@ pub fn out_line_json(line: &OutLine) -> serde_json::Value {
             title,
             step,
             started,
-        } => serde_json::json!({
-            "kind": "step",
-            "agent": agent,
-            "task": task,
-            "title": title,
-            "step": step,
-            "started": started,
-        }),
+            early,
+        } => {
+            let mut line = serde_json::json!({
+                "kind": "step",
+                "agent": agent,
+                "task": task,
+                "title": title,
+                "step": step,
+                "started": started,
+            });
+            // The early flag goes on the wire only when it is true, so the
+            // lines of today stay as they are.
+            if *early {
+                line["early"] = serde_json::json!(true);
+            }
+            line
+        }
         OutLine::Frame { agent, task, frame } => serde_json::json!({
             "kind": "frame",
             "agent": agent,
@@ -137,6 +149,7 @@ mod tests {
             title: "t".to_string(),
             step: "write",
             started: true,
+            early: false,
         });
         assert_eq!(
             back,
@@ -170,6 +183,39 @@ mod tests {
             back,
             json!({"kind": "final", "ok": true, "text": "done"})
         );
+    }
+
+    /// The early flag of a step line: `"early": true` beside the fields of
+    /// today when the step is early, and no `early` key when it is not, so
+    /// every line of today stays byte for byte.
+    #[test]
+    fn the_step_line_carries_early_only_when_true() {
+        let early = read_back(&OutLine::Step {
+            agent: "A",
+            task: 0,
+            title: "t".to_string(),
+            step: "write",
+            started: true,
+            early: true,
+        });
+        assert_eq!(
+            early,
+            json!({"kind": "step", "agent": "A", "task": 0, "title": "t", "step": "write", "started": true, "early": true})
+        );
+
+        let plain = read_back(&OutLine::Step {
+            agent: "A",
+            task: 0,
+            title: "t".to_string(),
+            step: "write",
+            started: true,
+            early: false,
+        });
+        assert_eq!(
+            plain,
+            json!({"kind": "step", "agent": "A", "task": 0, "title": "t", "step": "write", "started": true})
+        );
+        assert!(plain.get("early").is_none());
     }
 
     /// The In line: a good approval reads back with its fields and the id

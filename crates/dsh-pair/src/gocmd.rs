@@ -344,6 +344,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
                 title: command.clone(),
                 step: "build",
                 started: true,
+                early: false,
             });
             builds.push(run_after_command(repo, &home, command, limit));
             emit(&OutLine::Step {
@@ -352,6 +353,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
                 title: command.clone(),
                 step: "build",
                 started: false,
+                early: false,
             });
         }
     }
@@ -853,6 +855,7 @@ fn run_phase(
             title: event.title.clone(),
             step: event.what.word(),
             started: event.started,
+            early: event.early,
         });
         // The tasks a join has just put in main are ready.
         for id in &event.joined {
@@ -1880,6 +1883,7 @@ impl Worker for ServeWorker {
             title: task.title.clone(),
             step: "ahead",
             started: true,
+            early: false,
         });
         let result = serve_step_in(
             &step,
@@ -1905,6 +1909,7 @@ impl Worker for ServeWorker {
             title: task.title.clone(),
             step: "ahead",
             started: false,
+            early: false,
         });
         *self.ahead_same.lock().unwrap_or_else(|p| p.into_inner()) = None;
         match result {

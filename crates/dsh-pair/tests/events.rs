@@ -53,10 +53,10 @@ fn child(name: &str) -> std::process::Output {
 /// joins.
 fn events() -> Vec<Event> {
     vec![
-        Event { agent: Agent::A, what: What::Write, started: true, id: 0, title: "one".into(), joined: Vec::new() },
-        Event { agent: Agent::A, what: What::Write, started: false, id: 0, title: "one".into(), joined: Vec::new() },
-        Event { agent: Agent::B, what: What::Review, started: true, id: 1, title: "two".into(), joined: Vec::new() },
-        Event { agent: Agent::B, what: What::Join, started: false, id: 1, title: "two".into(), joined: Vec::new() },
+        Event { agent: Agent::A, what: What::Write, started: true, early: false, id: 0, title: "one".into(), joined: Vec::new() },
+        Event { agent: Agent::A, what: What::Write, started: false, early: false, id: 0, title: "one".into(), joined: Vec::new() },
+        Event { agent: Agent::B, what: What::Review, started: true, early: false, id: 1, title: "two".into(), joined: Vec::new() },
+        Event { agent: Agent::B, what: What::Join, started: false, early: false, id: 1, title: "two".into(), joined: Vec::new() },
     ]
 }
 
@@ -151,6 +151,7 @@ fn the_warning_comes_once_and_the_run_goes_on() {
             agent: Agent::A,
             what: What::Write,
             started: true,
+            early: false,
             id: 0,
             title: "one".into(),
             joined: Vec::new(),
