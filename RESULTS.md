@@ -5044,3 +5044,11 @@ Swift joined on both cards (--gpu-mode tensor), real agent work, log `~/logs/qwe
 | memory +6000 and core +200, about 2930 and 2985 MHz | 9.24 | 43, from line 887 |
 
 Hottest readings of the chip: 54 C on card 0 and 74 C on card 1. The memory temperature is not measured. Each setting ran for only 2 to 4 minutes, so this says nothing yet about stability. NVML counts the memory offset double: +2000 raises the clock by 1000 MHz.
+
+## Why one agent waits, 2027-01-01
+
+All 48 two-agent runs of the session logs, 420.1 minutes from the first to the last pair event of each run.
+
+- Time at each moment: both agents working 193.5 min, one working 148.1, none 78.5. Medians per run: 6.5 min of span, 2.4 / 1.3 / 1.3. The 12 runs since 2026-12-31 01:37, when the joins changed: 103.7 min, 48.2 / 42.5 / 13.0.
+- The 305.1 minutes of waiting (the idle agent of each "one" moment, twice each "none" moment), each second to one cause: a join or a build runs 110.7, no piece is left 83.7, the other agent plans 74.4, the next piece NEEDS one not done 25.6, a fix runs 10.4, other 0.3.
+- Word penalty of today: 18 words at -4, joined engine; medians of 14 sessions without it and 4 with it: hesitation words per 1,000 17.2 and 4.5, reasoning/arguments 2.45 and 1.96. Different tasks, so this is not a controlled comparison.
