@@ -55,7 +55,7 @@ impl PairWorker {
 }
 
 impl Worker for PairWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&crate::hands::Kept>) -> Result<String, String> {
         let prompt = self.in_copy(&write_prompt(&self.plan.brief(task.id)), copy);
         agent_step(
             &self.bin,

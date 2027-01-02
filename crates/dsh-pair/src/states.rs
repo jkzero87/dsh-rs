@@ -71,6 +71,15 @@ impl States {
         }
     }
 
+    /// The task the other agent of `agent` has taken and is not ready: the
+    /// piece it writes now. None when it has none. The lowest id first.
+    pub fn writing_task(&self, agent: Agent) -> Option<usize> {
+        self.tasks
+            .iter()
+            .find(|(_, entry)| entry.agent == agent.other() && !entry.ready)
+            .map(|(id, _)| *id)
+    }
+
     /// Takes the entry of `task` off the table.
     pub fn release(&mut self, task: usize) {
         self.tasks.remove(&task);

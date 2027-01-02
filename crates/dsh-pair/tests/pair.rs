@@ -2,7 +2,7 @@
 //! tests of piece 12b — three tasks with two on one file, a review with a
 //! fault, a check that fails once, and a worker that fails twice.
 
-use dsh_pair::hands::{Check, Hands};
+use dsh_pair::hands::{Check, Hands, Kept};
 use dsh_pair::pair::{AheadEnd, CheckEnd, Event, Summary, What, Worker, run};
 use dsh_pair::{Agent, Board, State, Task};
 use std::path::{Path, PathBuf};
@@ -162,7 +162,7 @@ impl Script {
 }
 
 impl Worker for Script {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         if self.take_fail(task.id) {
             return Err("scripted failure".into());
         }
@@ -460,6 +460,7 @@ fn the_final_text_says_passed_with_the_count_of_before_failures() {
         times: [None, None],
         pieces: vec![],
         ahead: vec![],
+        ahead_used: vec![],
         checks: vec![
             CheckEnd::PassedAfterFail(1),
             CheckEnd::PassedAfterFail(2),
@@ -539,7 +540,7 @@ struct NoCommitWorker {
 }
 
 impl Worker for NoCommitWorker {
-    fn write(&self, _agent: Agent, _copy: &Path, _task: &Task) -> Result<String, String> {
+    fn write(&self, _agent: Agent, _copy: &Path, _task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         Ok(self.answer.clone())
     }
 
@@ -678,7 +679,7 @@ struct MiddleNoCommit {
 }
 
 impl Worker for MiddleNoCommit {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         self.calls.lock().unwrap()[task.id] += 1;
         if task.id == 1 {
             return Ok(self.answer.clone());
@@ -756,7 +757,7 @@ fn a_middle_piece_with_nothing_to_change_closes_and_the_pieces_that_need_it_join
 struct UncommittedWorker;
 
 impl Worker for UncommittedWorker {
-    fn write(&self, _agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, _agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         std::fs::write(copy.join(&task.files[0]), format!("{} draft\n", task.id)).unwrap();
         Ok(String::new())
     }
@@ -852,7 +853,7 @@ struct JoinWindow {
 }
 
 impl Worker for JoinWindow {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         if task.id == 1 {
             let first = self.first.lock().unwrap().is_none();
             if first {
@@ -945,7 +946,7 @@ fn a_join_of_an_approved_task_does_not_wait_for_the_workers_next_task() {
 struct TwoCommitWorker;
 
 impl Worker for TwoCommitWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -1011,7 +1012,7 @@ struct NoteWorker {
 }
 
 impl Worker for NoteWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -1118,7 +1119,7 @@ struct SleepyWorker {
 }
 
 impl Worker for SleepyWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         let nap = if agent == Agent::A {
             self.slow
         } else {
@@ -1229,7 +1230,7 @@ struct NapPerTask {
 }
 
 impl Worker for NapPerTask {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         std::thread::sleep(self.naps[task.id]);
         append(
             copy,
@@ -1322,7 +1323,7 @@ struct HeldJoin {
 }
 
 impl Worker for HeldJoin {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         if task.id == 1 {
             // The join of piece 1 has started: the agent is writing piece 2
             // while the join runs its check.
@@ -1444,7 +1445,7 @@ struct FixNothing {
 }
 
 impl Worker for FixNothing {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -1544,7 +1545,7 @@ struct SetAsideWorker {
 }
 
 impl Worker for SetAsideWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         if task.id == 1 && !self.stuck.wait(Duration::from_secs(60)) {
             return Err("the second join of task 0 did not end in time".into());
         }
@@ -1742,7 +1743,7 @@ struct OneJoinWorker {
 }
 
 impl Worker for OneJoinWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         if task.id == 1 && !self.write1.wait(Duration::from_secs(60)) {
             return Err("the write of task 0 did not end in time".into());
         }
@@ -1870,7 +1871,7 @@ struct IdleWait {
 }
 
 impl Worker for IdleWait {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         if task.id == 2 && !self.join_end.wait(Duration::from_secs(60)) {
             return Err("the join of task 0 did not end in time".into());
         }
@@ -1940,7 +1941,7 @@ struct NeedsNow {
 }
 
 impl Worker for NeedsNow {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         if task.id == 2 && !self.join_end.wait(Duration::from_secs(60)) {
             return Err("the join of task 0 did not end in time".into());
         }
@@ -2011,7 +2012,7 @@ struct BadPiece {
 }
 
 impl Worker for BadPiece {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -2108,7 +2109,7 @@ struct RedAlone {
 }
 
 impl Worker for RedAlone {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         if task.id == 3 && !self.gate.wait(Duration::from_secs(60)) {
             return Err("the write of task 2 did not end in time".into());
         }
@@ -2215,7 +2216,7 @@ struct NoShorter {
 }
 
 impl Worker for NoShorter {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         if task.id == 2 && !self.gate.wait(Duration::from_secs(60)) {
             return Err("the write of task 1 did not end in time".into());
         }
@@ -2331,7 +2332,7 @@ struct OneEach {
 }
 
 impl Worker for OneEach {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         if task.id == 1 && !self.g0.wait(Duration::from_secs(20)) {
             return Err("the write of task 0 did not end in time".into());
         }
@@ -2468,7 +2469,7 @@ struct ProvesPair {
 }
 
 impl Worker for ProvesPair {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -2571,7 +2572,7 @@ struct BusyLine {
 }
 
 impl Worker for BusyLine {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         if task.id == 1 && !self.write0_end.wait(Duration::from_secs(20)) {
             return Err("the write of task 0 did not end in time".into());
         }
@@ -2689,7 +2690,7 @@ impl Worker for AheadDone {
         Ok(Some("ahead text".into()))
     }
 
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         if !self.ahead_done.wait(Duration::from_secs(60)) {
             return Err("the work-ahead did not end in time".into());
         }
@@ -2755,11 +2756,13 @@ fn the_free_agent_works_ahead_on_the_one_piece_and_the_run_ends_done() {
     assert!(read(&main_repo.join("one.txt")).contains("written"));
 }
 
-/// The worker of the cut test: the free agent works ahead on piece 0 and
-/// blocks until piece 0's write ends; the cut is then set and the work-ahead
-/// returns Cut. Piece 1 needs piece 0, so it starts when piece 0 is ready.
+/// The worker of the cut test: the free agent works ahead on piece 1 — the
+/// piece nobody has started, whose need piece 0 the other agent writes —
+/// and blocks until piece 1's write starts; the cut is then set and the
+/// work-ahead returns Cut. Piece 1 needs piece 0, so it starts when piece 0
+/// is ready.
 struct AheadCut {
-    write0_end: Arc<EventGate>,
+    write1_start: Arc<EventGate>,
     calls: Mutex<Vec<(Agent, usize)>>,
 }
 
@@ -2770,12 +2773,13 @@ impl Worker for AheadCut {
 
     fn ahead(&self, agent: Agent, _copy: &Path, task: &Task, stop: &Arc<AtomicBool>) -> Result<Option<String>, String> {
         self.calls.lock().unwrap().push((agent, task.id));
-        if task.id == 0 {
-            // Block until piece 0's write ends.
-            if !self.write0_end.wait(Duration::from_secs(60)) {
-                return Err("the write of piece 0 did not end in time".into());
+        if task.id == 1 {
+            // Block until piece 1's write starts.
+            if !self.write1_start.wait(Duration::from_secs(60)) {
+                return Err("the write of piece 1 did not start in time".into());
             }
-            // The cut is set as soon as the write ends: wait for it, bounded.
+            // The cut is set as soon as the piece is started: wait for it,
+            // bounded.
             let deadline = Instant::now() + Duration::from_secs(60);
             while !stop.load(Ordering::SeqCst) {
                 if Instant::now() >= deadline {
@@ -2788,7 +2792,7 @@ impl Worker for AheadCut {
         Ok(None)
     }
 
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -2819,34 +2823,36 @@ fn the_work_ahead_is_cut_when_the_first_piece_is_ready_and_the_second_starts() {
     let mut board = Board::new();
     board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
     board.add("two", vec!["two.txt".into()], vec![0], false).unwrap();
-    let write0_end = Arc::new(EventGate::new(What::Write, 0, 1, false));
+    let write1_start = Arc::new(EventGate::new(What::Write, 1, 1, true));
     let worker = AheadCut {
-        write0_end: Arc::clone(&write0_end),
+        write1_start: Arc::clone(&write1_start),
         calls: Mutex::new(Vec::new()),
     };
-    let write0_sink = write0_end.sink();
+    let write1_sink = write1_start.sink();
     let summary = run(
         &hands,
         board,
         &worker,
         &[],
         Duration::from_secs(60),
-        move |e: &Event| write0_sink(e),
+        move |e: &Event| write1_sink(e),
     )
     .unwrap();
     assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
-    // The work ahead on piece 0 was cut when piece 0 became ready.
+    // The free agent worked ahead on piece 1 (the piece nobody had started,
+    // whose need piece 0 the other agent writes), and it was cut when piece
+    // 1 was started.
     let calls = worker.calls.lock().unwrap().clone();
-    let on0 = calls.iter().filter(|(_, id)| *id == 0).count();
-    assert_eq!(on0, 1, "ahead calls on piece 0: {calls:?}");
+    let on1 = calls.iter().filter(|(_, id)| *id == 1).count();
+    assert_eq!(on1, 1, "ahead calls on piece 1: {calls:?}");
     let rec = summary
         .ahead
         .iter()
-        .find(|r| r.id == 0)
-        .expect("a record for piece 0");
+        .find(|r| r.id == 1)
+        .expect("a record for piece 1");
     match &rec.end {
         AheadEnd::Cut(Some(text)) => assert_eq!(text, "ahead text"),
-        other => panic!("the ahead on piece 0 ended {other:?}"),
+        other => panic!("the ahead on piece 1 ended {other:?}"),
     }
     // The second piece started: it was written and both pieces joined.
     assert!(summary.board.writer(1).is_some(), "piece 1 was never written");
@@ -2872,7 +2878,7 @@ impl Worker for AheadNever {
         Ok(Some("never".into()))
     }
 
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -2937,7 +2943,7 @@ impl Worker for AheadErr {
         Err("ahead failed on purpose".into())
     }
 
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -3016,7 +3022,7 @@ impl Worker for AheadEarly {
         Ok(Some("first".into()))
     }
 
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -3066,12 +3072,13 @@ fn an_ahead_that_returns_early_is_not_called_again_for_the_same_piece() {
     assert_eq!(calls[0], 0, "the ahead piece id");
 }
 
-/// The worker of the real-place test: the free agent works ahead on piece 0
-/// and blocks until piece 0's write ends; the cut is then set and the agent
-/// leaves an uncommitted file in its copy, so keep saves it under
-/// refs/ahead/0. Piece 1 needs piece 0, so it starts when piece 0 is ready.
+/// The worker of the real-place test: the free agent works ahead on piece 1
+/// — the piece nobody has started, whose need piece 0 the other agent
+/// writes — and blocks until piece 1's write starts; the cut is then set and
+/// the agent leaves an uncommitted file in its copy, so keep saves it under
+/// refs/ahead/1. Piece 1 needs piece 0, so it starts when piece 0 is ready.
 struct AheadReal {
-    write0_end: Arc<EventGate>,
+    write1_start: Arc<EventGate>,
     calls: Mutex<Vec<(Agent, usize)>>,
 }
 
@@ -3082,10 +3089,10 @@ impl Worker for AheadReal {
 
     fn ahead(&self, agent: Agent, copy: &Path, task: &Task, stop: &Arc<AtomicBool>) -> Result<Option<String>, String> {
         self.calls.lock().unwrap().push((agent, task.id));
-        if task.id == 0 {
-            // Block until piece 0's write ends, then the cut is set.
-            if !self.write0_end.wait(Duration::from_secs(60)) {
-                return Err("the write of piece 0 did not end in time".into());
+        if task.id == 1 {
+            // Block until piece 1's write starts, then the cut is set.
+            if !self.write1_start.wait(Duration::from_secs(60)) {
+                return Err("the write of piece 1 did not start in time".into());
             }
             let deadline = Instant::now() + Duration::from_secs(60);
             while !stop.load(Ordering::SeqCst) {
@@ -3095,7 +3102,7 @@ impl Worker for AheadReal {
                 std::thread::yield_now();
             }
             // The work ahead: a file left uncommitted in the copy; keep
-            // saves it under refs/ahead/0.
+            // saves it under refs/ahead/1.
             std::fs::write(copy.join("ahead.txt"), "done ahead\n")
                 .map_err(|e| format!("cannot write ahead.txt: {e}"))?;
             return Ok(Some("ahead text".into()));
@@ -3103,7 +3110,7 @@ impl Worker for AheadReal {
         Ok(None)
     }
 
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -3134,42 +3141,44 @@ fn the_work_ahead_works_in_the_copy_and_what_was_done_lives_in_refs_ahead() {
     let mut board = Board::new();
     board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
     board.add("two", vec!["two.txt".into()], vec![0], false).unwrap();
-    let write0_end = Arc::new(EventGate::new(What::Write, 0, 1, false));
+    let write1_start = Arc::new(EventGate::new(What::Write, 1, 1, true));
     let worker = AheadReal {
-        write0_end: Arc::clone(&write0_end),
+        write1_start: Arc::clone(&write1_start),
         calls: Mutex::new(Vec::new()),
     };
-    let write0_sink = write0_end.sink();
+    let write1_sink = write1_start.sink();
     let summary = run(
         &hands,
         board,
         &worker,
         &[],
         Duration::from_secs(60),
-        move |e: &Event| write0_sink(e),
+        move |e: &Event| write1_sink(e),
     )
     .unwrap();
     assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
-    // The work ahead on piece 0 was cut when piece 0 became ready.
+    // The free agent worked ahead on piece 1 (the piece nobody had started,
+    // whose need piece 0 the other agent writes), and it was cut when piece
+    // 1 was started.
     let calls = worker.calls.lock().unwrap().clone();
-    let on0 = calls.iter().filter(|(_, id)| *id == 0).count();
-    assert_eq!(on0, 1, "ahead calls on piece 0: {calls:?}");
+    let on1 = calls.iter().filter(|(_, id)| *id == 1).count();
+    assert_eq!(on1, 1, "ahead calls on piece 1: {calls:?}");
     let writer = summary.board.writer(0).expect("task 0 has a writer");
     let free = writer.other();
     assert!(
-        calls.iter().any(|(a, id)| *a == free && *id == 0),
+        calls.iter().any(|(a, id)| *a == free && *id == 1),
         "the free agent worked ahead: {calls:?}"
     );
     let rec = summary
         .ahead
         .iter()
-        .find(|r| r.id == 0)
-        .expect("a record for piece 0");
+        .find(|r| r.id == 1)
+        .expect("a record for piece 1");
     match &rec.end {
         AheadEnd::Cut(Some(text)) => assert_eq!(text, "ahead text"),
-        other => panic!("the ahead on piece 0 ended {other:?}"),
+        other => panic!("the ahead on piece 1 ended {other:?}"),
     }
-    // What was done ahead lives in refs/ahead/0 of the free agent's copy.
+    // What was done ahead lives in refs/ahead/1 of the free agent's copy.
     let copy = hands.copy(free);
     let kept = rec.kept.as_ref().expect("the work ahead was kept");
     assert!(
@@ -3177,10 +3186,10 @@ fn the_work_ahead_works_in_the_copy_and_what_was_done_lives_in_refs_ahead() {
         "kept files: {:?}",
         kept.files
     );
-    let tip = git(&copy, &["rev-parse", "refs/ahead/0"]).trim().to_string();
+    let tip = git(&copy, &["rev-parse", "refs/ahead/1"]).trim().to_string();
     assert_eq!(tip, kept.tip, "the ref holds the kept tip");
     assert!(
-        git(&copy, &["show", "refs/ahead/0:ahead.txt"]).contains("done ahead"),
+        git(&copy, &["show", "refs/ahead/1:ahead.txt"]).contains("done ahead"),
         "ahead.txt is in the ref"
     );
     // The copy is back on main, and the agent wrote the second piece there.
@@ -3193,5 +3202,488 @@ fn the_work_ahead_works_in_the_copy_and_what_was_done_lives_in_refs_ahead() {
     assert!(
         !main_repo.join("ahead.txt").exists(),
         "the work ahead reached main"
+    );
+}
+
+// The work ahead on the next piece: the free agent works on a piece nobody
+// has started — one it cannot take now and whose needs are done — while the
+// other writes; and the delivery: the writer of a worked-ahead piece waits
+// for the keep and receives the commits.
+
+/// The board of the next-piece tests: three pieces on one shared file, no
+/// needs, no review — one module, so the writer of the first keeps the
+/// other two and the free agent cannot take any of them.
+fn shared_three() -> Board {
+    let mut board = Board::new();
+    board.add("one", vec!["shared.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["shared.txt".into()], vec![], false).unwrap();
+    board.add("three", vec!["shared.txt".into()], vec![], false).unwrap();
+    board
+}
+
+/// The worker of the selection test: the free agent's work ahead records
+/// its calls and answers at once; the writer of the first piece waits for
+/// the first work-ahead call, so the choice is made and seen before the
+/// writer ends.
+struct AheadSelect {
+    first_call: Arc<Gate>,
+    calls: Mutex<Vec<(Agent, usize)>>,
+}
+
+impl Worker for AheadSelect {
+    fn works_ahead(&self) -> bool {
+        true
+    }
+
+    fn ahead(&self, agent: Agent, _copy: &Path, task: &Task, _stop: &Arc<AtomicBool>) -> Result<Option<String>, String> {
+        self.calls.lock().unwrap().push((agent, task.id));
+        self.first_call.open();
+        Ok(Some("ahead text".into()))
+    }
+
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+        if task.id == 0 && !self.first_call.wait(Duration::from_secs(60)) {
+            return Err("the work ahead never started".into());
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(&self, _agent: Agent, _copy: &Path, _task: &Task, _diff: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+/// "three pieces that share a file, A writing the first and B free: B works
+/// ahead on the second, and not on the first."
+#[test]
+fn the_free_agent_works_ahead_on_the_second_piece_and_not_on_the_first() {
+    let t = Temp::new("ahead-select");
+    let (_main_repo, hands) = setup(&t);
+    let first_call = Arc::new(Gate::new());
+    let worker = AheadSelect {
+        first_call: Arc::clone(&first_call),
+        calls: Mutex::new(Vec::new()),
+    };
+    let summary = run(
+        &hands,
+        shared_three(),
+        &worker,
+        &[],
+        Duration::from_secs(60),
+        |_| {},
+    )
+    .unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    let calls = worker.calls.lock().unwrap().clone();
+    // The first piece has a writer; the free agent is the other, and its
+    // first work ahead is on the second piece.
+    let writer = summary.board.writer(0).expect("task 0 has a writer");
+    let free = writer.other();
+    assert_eq!(
+        calls.first(),
+        Some(&(free, 1)),
+        "the first work ahead is not on the second piece: {calls:?}"
+    );
+    // The first piece is never the choice while the others wait: a work
+    // ahead on it can only come after the second and the third are done.
+    if let Some(pos) = calls.iter().position(|(_, id)| *id == 0) {
+        assert!(
+            pos > 2,
+            "the first piece was chosen before the others were done: {calls:?}"
+        );
+    }
+    // All three pieces joined.
+    for id in 0..3 {
+        assert_eq!(summary.board.state(id), State::Joined, "task {id}");
+    }
+}
+
+/// The worker of the on-itself test: the free agent's work ahead commits
+/// "ahead one" / "ahead two" in its copy and answers at once — it never
+/// waits for the cut. The writer of the first piece waits for the first
+/// call, and the writer of the second piece waits for the second work-ahead
+/// call, so each work ahead ends by itself before the next piece is started.
+struct AheadOn {
+    first_call: Arc<Gate>,
+    second_call: Arc<Gate>,
+    calls: Mutex<Vec<(Agent, usize)>>,
+}
+
+impl Worker for AheadOn {
+    fn works_ahead(&self) -> bool {
+        true
+    }
+
+    fn ahead(&self, agent: Agent, copy: &Path, task: &Task, _stop: &Arc<AtomicBool>) -> Result<Option<String>, String> {
+        if task.id == 0 {
+            // The form-b call on the first piece, once the others are done:
+            // it keeps nothing and is not part of this test.
+            return Ok(None);
+        }
+        self.calls.lock().unwrap().push((agent, task.id));
+        if task.id == 1 {
+            self.first_call.open();
+        } else {
+            self.second_call.open();
+        }
+        let line = if task.id == 1 { "ahead one" } else { "ahead two" };
+        append(copy, &task.files[0], &format!("{line}\n"));
+        Ok(Some("ahead text".into()))
+    }
+
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&Kept>) -> Result<String, String> {
+        // The first piece waits for the first work-ahead call; the second
+        // piece waits for the second, so the work ahead of each ends by
+        // itself before the next piece is started.
+        let gate = match task.id {
+            0 => Some(&self.first_call),
+            1 => Some(&self.second_call),
+            _ => None,
+        };
+        if let Some(gate) = gate
+            && !gate.wait(Duration::from_secs(60))
+        {
+            return Err(format!("the work ahead of piece {} never started", task.id));
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(&self, _agent: Agent, _copy: &Path, _task: &Task, _diff: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+/// "B ends the second ahead by itself and goes on with the third."
+#[test]
+fn the_work_ahead_ends_by_itself_and_goes_on_with_the_next_piece() {
+    let t = Temp::new("ahead-on");
+    let (main_repo, hands) = setup(&t);
+    let first_call = Arc::new(Gate::new());
+    let second_call = Arc::new(Gate::new());
+    let worker = AheadOn {
+        first_call: Arc::clone(&first_call),
+        second_call: Arc::clone(&second_call),
+        calls: Mutex::new(Vec::new()),
+    };
+    let summary = run(
+        &hands,
+        shared_three(),
+        &worker,
+        &[],
+        Duration::from_secs(60),
+        |_| {},
+    )
+    .unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    let writer = summary.board.writer(0).expect("task 0 has a writer");
+    let free = writer.other();
+    // The two work-aheads: the second piece, then the third — the call on
+    // the third piece is there only when the work ahead on the second ended
+    // and the agent went on with the next choice.
+    let calls = worker.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![(free, 1), (free, 2)],
+        "the work-aheads are not the second and the third: {calls:?}"
+    );
+    // The work ahead on the second piece ended and the agent went on with
+    // the third: the call on piece 2 is there only after piece 1's work
+    // ahead ended. It ended by itself (Ready) or was cut when the writer
+    // reached it — either way it kept its commit.
+    let rec1 = summary
+        .ahead
+        .iter()
+        .find(|r| r.id == 1)
+        .expect("no record for piece 1");
+    match &rec1.end {
+        AheadEnd::Ready(_) | AheadEnd::Cut(_) => {}
+        other => panic!("the work ahead on piece 1 did not end: {other:?}"),
+    }
+    assert!(!rec1.same, "the work ahead on piece 1 was on a piece being written");
+    assert!(rec1.kept.is_some(), "the work ahead on piece 1 kept nothing");
+    // All three pieces joined, and the work ahead never reached main.
+    for id in 0..3 {
+        assert_eq!(summary.board.state(id), State::Joined, "task {id}");
+    }
+    let text = read(&main_repo.join("shared.txt"));
+    assert!(!text.contains("ahead one") && !text.contains("ahead two"), "the work ahead reached main: {text}");
+}
+
+/// The worker of the cut-next test: the free agent's work ahead on the
+/// second piece leaves an uncommitted file and blocks until the write of
+/// that piece starts; the cut is then set and the work ahead ends Cut,
+/// kept. The writer of the second piece records what its write received.
+struct AheadCutNext {
+    write1_start: Arc<EventGate>,
+    calls: Mutex<Vec<(Agent, usize)>>,
+    received: Mutex<Vec<(usize, Option<String>)>>,
+}
+
+impl Worker for AheadCutNext {
+    fn works_ahead(&self) -> bool {
+        true
+    }
+
+    fn ahead(&self, agent: Agent, copy: &Path, task: &Task, stop: &Arc<AtomicBool>) -> Result<Option<String>, String> {
+        self.calls.lock().unwrap().push((agent, task.id));
+        if task.id == 1 {
+            // An uncommitted file in the copy: keep saves it.
+            std::fs::write(copy.join("ahead.txt"), "done ahead\n")
+                .map_err(|e| format!("cannot write ahead.txt: {e}"))?;
+            // Block until the write of piece 1 starts.
+            if !self.write1_start.wait(Duration::from_secs(60)) {
+                return Err("the write of piece 1 did not start in time".into());
+            }
+            // The cut is set as soon as the piece is started: wait for it,
+            // bounded.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !stop.load(Ordering::SeqCst) {
+                if Instant::now() >= deadline {
+                    return Err("the cut was not set in time".into());
+                }
+                std::thread::yield_now();
+            }
+            return Ok(Some("ahead text".into()));
+        }
+        Ok(None)
+    }
+
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, ahead: Option<&Kept>) -> Result<String, String> {
+        self.received
+            .lock()
+            .unwrap()
+            .push((task.id, ahead.map(|k| k.tip.clone())));
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(&self, _agent: Agent, _copy: &Path, _task: &Task, _diff: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+/// "A reaches the second while B is still on it: B is cut, A's write starts
+/// after keep, and it receives the commits."
+#[test]
+fn the_writer_of_a_worked_ahead_piece_waits_for_the_keep_and_gets_the_commits() {
+    let t = Temp::new("ahead-cut-next");
+    let (main_repo, hands) = setup(&t);
+    let write1_start = Arc::new(EventGate::new(What::Write, 1, 1, true));
+    let worker = AheadCutNext {
+        write1_start: Arc::clone(&write1_start),
+        calls: Mutex::new(Vec::new()),
+        received: Mutex::new(Vec::new()),
+    };
+    let write1_sink = write1_start.sink();
+    let summary = run(
+        &hands,
+        shared_three(),
+        &worker,
+        &[],
+        Duration::from_secs(60),
+        move |e: &Event| write1_sink(e),
+    )
+    .unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    // The work ahead on piece 1 was cut when piece 1 was started, and kept.
+    let rec = summary
+        .ahead
+        .iter()
+        .find(|r| r.id == 1)
+        .expect("a record for piece 1");
+    match &rec.end {
+        AheadEnd::Cut(Some(text)) => assert_eq!(text, "ahead text"),
+        other => panic!("the ahead on piece 1 ended {other:?}"),
+    }
+    let kept = rec.kept.as_ref().expect("the work ahead was kept");
+    assert!(
+        kept.files.iter().any(|f| f == "ahead.txt"),
+        "kept files: {:?}",
+        kept.files
+    );
+    // The writer of piece 1 received the kept commits: its write saw the
+    // tip of the work ahead.
+    let received = worker.received.lock().unwrap().clone();
+    let got = received
+        .iter()
+        .find(|(id, _)| *id == 1)
+        .map(|(_, tip)| tip.clone())
+        .flatten();
+    assert_eq!(
+        got.as_ref(),
+        Some(&kept.tip),
+        "the write of piece 1 did not receive the kept commits: {received:?}"
+    );
+    // The write started after the keep: the piece joined and the work
+    // ahead itself is not in main.
+    assert_eq!(summary.board.state(1), State::Joined, "task 1");
+    assert!(
+        !main_repo.join("ahead.txt").exists(),
+        "the work ahead reached main"
+    );
+}
+
+/// The worker of the none test: the free agent's work ahead fails on the
+/// second piece and keeps nothing on the third; both writes start as today
+/// and receive None.
+struct AheadNone {
+    first_call: Arc<Gate>,
+    calls: Mutex<Vec<(Agent, usize)>>,
+    received: Mutex<Vec<(usize, Option<String>)>>,
+}
+
+impl Worker for AheadNone {
+    fn works_ahead(&self) -> bool {
+        true
+    }
+
+    fn ahead(&self, agent: Agent, _copy: &Path, task: &Task, _stop: &Arc<AtomicBool>) -> Result<Option<String>, String> {
+        self.calls.lock().unwrap().push((agent, task.id));
+        self.first_call.open();
+        if task.id == 1 {
+            return Err("ahead failed on purpose".into());
+        }
+        Ok(None)
+    }
+
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, ahead: Option<&Kept>) -> Result<String, String> {
+        if task.id == 0 && !self.first_call.wait(Duration::from_secs(60)) {
+            return Err("the work ahead never started".into());
+        }
+        self.received
+            .lock()
+            .unwrap()
+            .push((task.id, ahead.map(|k| k.tip.clone())));
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(&self, _agent: Agent, _copy: &Path, _task: &Task, _diff: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+/// "the work ahead fails or keeps nothing: A's write starts and receives
+/// None."
+#[test]
+fn a_work_ahead_that_fails_or_keeps_nothing_leaves_the_write_with_none() {
+    let t = Temp::new("ahead-none");
+    let (_main_repo, hands) = setup(&t);
+    let first_call = Arc::new(Gate::new());
+    let worker = AheadNone {
+        first_call: Arc::clone(&first_call),
+        calls: Mutex::new(Vec::new()),
+        received: Mutex::new(Vec::new()),
+    };
+    let summary = run(
+        &hands,
+        shared_three(),
+        &worker,
+        &[],
+        Duration::from_secs(60),
+        |_| {},
+    )
+    .unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    // The records: piece 1 failed, piece 2 kept nothing.
+    let rec1 = summary.ahead.iter().find(|r| r.id == 1).expect("piece 1");
+    match &rec1.end {
+        AheadEnd::Failed(why) => assert_eq!(why, "ahead failed on purpose"),
+        other => panic!("the ahead on piece 1 ended {other:?}"),
+    }
+    assert!(rec1.kept.is_none(), "the failed work ahead kept something");
+    let rec2 = summary.ahead.iter().find(|r| r.id == 2).expect("piece 2");
+    // The work ahead on piece 2 kept nothing: it ends Nothing, or Cut when
+    // the writer had already started the piece — either way it kept nothing.
+    match &rec2.end {
+        AheadEnd::Nothing | AheadEnd::Cut(None) => {}
+        other => panic!("the ahead on piece 2 ended {other:?}"),
+    }
+    assert!(rec2.kept.is_none(), "the work ahead that kept nothing kept something");
+    // The writes of pieces 1 and 2 started and received None.
+    let received = worker.received.lock().unwrap().clone();
+    for id in [1, 2] {
+        let got = received
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, tip)| tip.clone())
+            .flatten();
+        assert_eq!(got, None, "the write of piece {id} received a work ahead: {received:?}");
+    }
+}
+
+/// "one piece only: as today, and the final text says 'not delivered'."
+#[test]
+fn the_final_text_says_not_delivered_for_work_ahead_on_the_piece_being_written() {
+    let t = Temp::new("ahead-not-delivered");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    let ahead_done = Arc::new(Gate::new());
+    let worker = AheadDone {
+        ahead_done: Arc::clone(&ahead_done),
+        calls: Mutex::new(Vec::new()),
+    };
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        &[],
+        Duration::from_secs(60),
+        |_| {},
+    )
+    .unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    assert_eq!(summary.ahead.len(), 1, "ahead records");
+    assert!(
+        summary.ahead[0].same,
+        "the work ahead was not on the piece being written"
+    );
+    let plan = dsh_pair::plan::Plan::parse(
+        r#"{"goal": "ship", "tasks": [{"title": "one", "request": "r", "files": ["one.txt"], "minutes": 1, "review": false}]}"#,
+    )
+    .unwrap();
+    let text = dsh_pair::gocmd::build_final_text(&plan, &summary, &[], &[], 1.0, &None, &[]);
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("- A: one,"))
+        .unwrap_or_else(|| panic!("no work-ahead line in: {text}"));
+    assert!(
+        line.contains(", not delivered"),
+        "the line does not say not delivered: {line}"
     );
 }

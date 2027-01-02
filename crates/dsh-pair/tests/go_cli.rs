@@ -1479,6 +1479,7 @@ fn the_final_text_lists_a_check_that_never_ran_as_not_needed() {
         times: [None, None],
         pieces: vec![],
         ahead: vec![],
+        ahead_used: vec![],
         checks: vec![
             dsh_pair::pair::CheckEnd::NotNeeded,
             dsh_pair::pair::CheckEnd::Passed,
@@ -1552,6 +1553,7 @@ fn the_final_text_names_the_pieces_with_no_change() {
         times: [None, None],
         pieces: vec![],
         ahead: vec![],
+        ahead_used: vec![],
         checks: vec![],
         set_aside: vec![],
         no_change: vec![(0, Some("30 of 30, nothing to commit".to_string()))],
@@ -1601,6 +1603,7 @@ fn the_build_lines_go_after_the_checks_line() {
         times: [None, None],
         pieces: vec![],
         ahead: vec![],
+        ahead_used: vec![],
         checks: vec![],
         set_aside: vec![],
         no_change: vec![],
@@ -1666,6 +1669,7 @@ fn the_final_text_lists_the_pieces_longest_first_after_the_work_line() {
             None,
         ],
         ahead: vec![],
+        ahead_used: vec![],
         checks: vec![],
         set_aside: vec![],
         no_change: vec![],
@@ -2252,11 +2256,15 @@ const AHEAD_PLAN: &str =
     r#"{"goal":"ship","tasks":[{"title":"one","request":"write a.txt","files":["a.txt"],"minutes":10,"review":false}]}"#;
 
 /// The work-ahead prompt of the record: the one that begins with its first
-/// line; the planner, the coverage and the write prompts begin differently.
+/// line — either form; the planner, the coverage and the write prompts begin
+/// differently.
 fn ahead_prompts(prompts: &[(String, String)]) -> Vec<(String, String)> {
     prompts
         .iter()
-        .filter(|(_, text)| text.starts_with("Another agent is writing a piece of work right now"))
+        .filter(|(_, text)| {
+            text.starts_with("Another agent is writing a piece of work right now")
+                || text.starts_with("Nobody has started this piece")
+        })
         .cloned()
         .collect()
 }
@@ -2580,4 +2588,166 @@ fn the_two_ahead_step_lines_go_around_the_frames_also_when_cut() {
             );
         }
     }
+}
+
+/// The plan of the delivery test: five pieces, all on the one shared file,
+/// no needs, no review — one module, so the writer of `one` keeps the rest
+/// and the free agent stays free. B writes `one`; A works ahead on `two`,
+/// `three`, `four`, `five` — the pieces nobody has started. B then writes
+/// them, one after another, and each of its answers ends with a different
+/// AHEAD word.
+const FIVE_PLAN: &str = r#"{"goal":"ship","tasks":[
+    {"title":"one","request":"write shared.txt","files":["shared.txt"],"minutes":10,"review":false},
+    {"title":"two","request":"write shared.txt","files":["shared.txt"],"minutes":10,"review":false},
+    {"title":"three","request":"write shared.txt","files":["shared.txt"],"minutes":10,"review":false},
+    {"title":"four","request":"write shared.txt","files":["shared.txt"],"minutes":10,"review":false},
+    {"title":"five","request":"write shared.txt","files":["shared.txt"],"minutes":10,"review":false}]}"#;
+
+/// "the prompt of the real worker has the block with the real commits, the
+/// commits exist in its copy, and each of the four endings gives its 'used'
+/// text." The write of `two` carries the DONE AHEAD block with the real
+/// start, tip and subjects of the work ahead; those commits are in the
+/// writer's copy; and the final text says used all, part, nothing and not
+/// said next to the lines of the work aheads.
+#[test]
+fn the_real_worker_gets_the_block_with_the_real_commits_and_each_ending_says_its_used() {
+    let t = Temp::new("ahead-deliver");
+    std::fs::write(t.repo().join(".dsh-pair.json"), r#"{"ahead": true}"#).unwrap();
+    let record = t.home().join("sent.jsonl");
+    let out = t
+        .go()
+        .env("FAKE_SERVE_PLAN", FIVE_PLAN)
+        // go runs the planner twice; both replies must be the five-piece
+        // plan, or the second one defaults to two pieces.
+        .env("FAKE_SERVE_PLAN_SECOND", FIVE_PLAN)
+        // The write of `one` is slow, so the free agent's window opens
+        // while B writes it and the work aheads of the next pieces happen.
+        .env("FAKE_SERVE_WRITE_SLOW", "1")
+        // The writes in order: one (no work ahead), two, three, four, five.
+        // The last AHEAD word repeats for `five`, which gets no AHEAD line.
+        .env("FAKE_SERVE_WRITE_ENDS", "done,all,part,nothing,done")
+        .env("FAKE_SERVE_RECORD", &record)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "go did not end ok: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+
+    // The write of `two` carries the DONE AHEAD block with the real commits.
+    let all_prompts = sent_prompts(&record);
+    let two = all_prompts
+        .iter()
+        .find(|(_, text)| text.contains("DONE AHEAD") && text.contains("YOUR TASK: two"))
+        .unwrap_or_else(|| panic!("no DONE AHEAD write of two in the record"));
+    let block = two.1.split_once("Its commits are ")
+        .and_then(|(_, rest)| rest.split_once(":"))
+        .unwrap_or_else(|| panic!("no commit range in the block: {}", two.1));
+    let range = block.0.trim();
+    assert!(
+        range.contains(".."),
+        "the commit range is not start..tip: {range}"
+    );
+    assert!(
+        two.1.contains("git cherry-pick") && two.1.contains("AHEAD: all, AHEAD: part, or AHEAD: nothing"),
+        "the block is not the DONE AHEAD text: {}",
+        two.1
+    );
+
+    // The commits of the work ahead on `two` — the block's own tip — exist
+    // in the writer's copy (home/b), fetched from the free agent's copy.
+    let b = t.home().join("b");
+    let tip = range.split_once("..").map(|(_, tip)| tip.trim()).unwrap_or("");
+    assert!(!tip.is_empty(), "no tip in the commit range: {range}");
+    let exists = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&b)
+        .args(["cat-file", "-e", tip])
+        .status()
+        .unwrap()
+        .success();
+    assert!(exists, "the block's tip is not in the writer's copy: {tip}");
+    assert!(
+        git(&b, &["log", "-1", "--format=%s", tip]).contains("ahead work"),
+        "the block's tip is not the work-ahead commit"
+    );
+
+    // The final text says each ending next to the line of the work ahead.
+    let text = finals[0]["text"].as_str().unwrap_or_else(|| panic!("no final text: {finals:?}"));
+    for (id, used) in [(2, "all"), (3, "part"), (4, "nothing"), (5, "not said")] {
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(&format!("- A: {},", ["", "", "two", "three", "four", "five"][id])))
+            .unwrap_or_else(|| panic!("no work-ahead line for piece {id} in: {text}"));
+        assert!(
+            line.contains(&format!(", used: {used}")),
+            "the line for piece {id} does not say used: {used}: {line}"
+        );
+    }
+}
+
+/// "what was done ahead never reaches main by itself: a worker that ignores
+/// the block leaves main without it." The fake write does not cherry-pick
+/// the work ahead, so main carries the write's `fake` line and never the
+/// work ahead's `ahead work`.
+#[test]
+fn a_worker_that_ignores_the_block_leaves_main_without_the_work_ahead() {
+    let t = Temp::new("ahead-ignored");
+    std::fs::write(t.repo().join(".dsh-pair.json"), r#"{"ahead": true}"#).unwrap();
+    let plan = r#"{"goal":"ship","tasks":[
+        {"title":"one","request":"write shared.txt","files":["shared.txt"],"minutes":10,"review":false},
+        {"title":"two","request":"write shared.txt","files":["shared.txt"],"minutes":10,"review":false}]}"#;
+    let out = t
+        .go()
+        .env("FAKE_SERVE_PLAN", plan)
+        .env("FAKE_SERVE_PLAN_SECOND", plan)
+        // The write of `one` is slow, so the free agent works ahead on
+        // `two` while B writes `one`.
+        .env("FAKE_SERVE_WRITE_SLOW", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "go did not end ok: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    // The work ahead on `two` happened and was kept in the free agent's
+    // copy, but main carries only the write's line, never the work ahead.
+    let txt = std::fs::read_to_string(t.repo().join("shared.txt")).unwrap_or_default();
+    assert!(txt.contains("fake"), "main's shared.txt has no write: {txt}");
+    assert!(
+        !txt.contains("ahead work"),
+        "the work ahead reached main by itself: {txt}"
+    );
+    let a = t.home().join("a");
+    let refs = git(&a, &["for-each-ref", "--format=%(refname)", "refs/ahead/"]);
+    assert!(
+        refs.contains("refs/ahead/1"),
+        "the work ahead on two (piece 1) was not kept: {refs}"
+    );
 }

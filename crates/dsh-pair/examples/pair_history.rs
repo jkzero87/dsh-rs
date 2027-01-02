@@ -271,7 +271,7 @@ struct HistoryWorker {
 }
 
 impl Worker for HistoryWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task, _ahead: Option<&dsh_pair::hands::Kept>) -> Result<String, String> {
         let _ = agent;
         let hash = self
             .commits
@@ -298,7 +298,7 @@ impl Worker for HistoryWorker {
         let _ = (agent, report);
         // A join that conflicted: the real change is applied again on the
         // line update left on top of main.
-        self.write(agent, copy, task)
+        self.write(agent, copy, task, None)
     }
 }
 

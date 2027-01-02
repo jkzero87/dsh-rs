@@ -404,6 +404,19 @@ impl Hands {
         }
     }
 
+    /// Before a write whose piece the other agent worked ahead on: fetch
+    /// what its work ahead kept — `refs/ahead/<id>` of the other copy —
+    /// into this copy, so the commits exist there. Nothing is applied: the
+    /// commits are only fetched, and the worker decides what to take of
+    /// them.
+    pub fn fetch_ahead(&self, agent: Agent, id: usize) -> Result<(), String> {
+        let dir = self.copy(agent);
+        let other = self.copy(agent.other());
+        let name = format!("refs/ahead/{id}");
+        git(&dir, &[OsStr::new("fetch"), other.as_os_str(), OsStr::new(&name)])
+            .map(|_| ())
+    }
+
     /// After a session that died: abort a rebase or cherry-pick in
     /// progress, forced checkout of main, `git reset --hard <commit>`,
     /// `git clean -fd`. The line is left as it was at `commit`.
