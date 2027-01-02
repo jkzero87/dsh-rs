@@ -940,10 +940,12 @@ const OPEN_NEXT: &str = "Nobody has started this piece. The other agent will rec
 const CHOOSE_WRITING: &str = "HOW TO CHOOSE\n- Look at git log and at the draft first: what is done, what the other agent does now, what is left.\n- When a piece waits for that one, start on that piece, with the names and signatures that the card promises.\n- When none waits, do a part of the other agent's piece that it will reach late and that would cost it many steps: first its tests, then the facts that it will have to search for.\n- Do not do what it is doing now: it will finish that before you.\n";
 
 /// The HOW TO CHOOSE bullets of the work-ahead prompt when nobody had
-/// started the piece: the piece is the agent's own to do, and the only line
-/// of the other agent's piece is the one on the names and signatures of the
-/// piece it is writing now, which `{now}` names.
-const CHOOSE_NEXT: &str = "HOW TO CHOOSE\n- Look at git log and at the draft first: what is done, what the other agent does now, what is left.\n- The other agent is writing {now} right now: with the names and signatures that its card promises, and never of its files that it is changing now.\n";
+/// started the piece: the piece is the agent's own to do, and a line that
+/// the other agent may be in the same files — which is expected, because
+/// each works in its own copy — so change every file this piece needs,
+/// leave the part of {now} as it is, and use the names and signatures its
+/// card gives. `{now}` names the piece the other agent writes now.
+const CHOOSE_NEXT: &str = "HOW TO CHOOSE\n- Look at git log and at the draft first: what is done, what the other agent does now, what is left.\n- The other agent is writing {now} right now, and it may be in the same files as this piece. That is expected: you work in your own copy, so change every file that this piece needs. Leave the part that belongs to {now} as it is, and use the names and signatures that it will leave, as your card gives them.\n";
 
 pub fn build_final_text(
     plan: &crate::plan::Plan,
@@ -2096,6 +2098,18 @@ mod tests {
         assert!(
             prompt.contains("The other agent is writing two right now"),
             "form a does not name the piece being written: {prompt}"
+        );
+        // The bullet on the files of the piece being written: names the
+        // piece, and the old prohibition on its files is in no form.
+        assert!(
+            prompt.contains(
+                "- The other agent is writing two right now, and it may be in the same files as this piece. That is expected: you work in your own copy, so change every file that this piece needs. Leave the part that belongs to two as it is, and use the names and signatures that it will leave, as your card gives them.\n"
+            ),
+            "form a lacks the new bullet with the title of the piece being written: {prompt}"
+        );
+        assert!(
+            !prompt.to_lowercase().contains("never of its files"),
+            "the old prohibition on the files is still in the prompt: {prompt}"
         );
         assert!(
             !prompt.contains("PIECES THAT WAIT FOR THAT ONE"),
