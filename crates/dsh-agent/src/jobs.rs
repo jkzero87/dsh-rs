@@ -20,7 +20,8 @@
 //!   with dsh's payload shapes (jobs-local `recordSessionEvent`);
 //! * `job_output` answers with the output since the previous read (the
 //!   model cursor) plus the status line; a wait that times out leaves the
-//!   job running and is not an error.
+//!   job running and is not an error;
+//! * the user's stop ends a wait and leaves the job running.
 //!
 //! The process side is the [`JobProcess`] trait: production runs
 //! [`dsh_exec::spawn_background`]'s `BackgroundCommand`, the unit tests
@@ -28,6 +29,7 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -493,15 +495,22 @@ impl JobRegistry {
         }
     }
 
-    /// Block until the job settles or the timeout passes (jobs-local
-    /// `waitJob`): a timed-out wait is not an error, the job keeps running.
-    pub fn wait(&mut self, id: &str, timeout: Duration) -> Result<(), UnknownJob> {
+    /// Block until the job settles, the timeout passes, or the user's stop
+    /// flag is raised (jobs-local `waitJob`): a timed-out or stopped wait is
+    /// not an error, the job keeps running.
+    pub fn wait(
+        &mut self,
+        id: &str,
+        timeout: Duration,
+        stop: Option<&AtomicBool>,
+    ) -> Result<(), UnknownJob> {
         let deadline = Instant::now() + timeout;
         loop {
             self.sweep();
             match self.jobs.iter().find(|job| job.id == id) {
                 None => return Err(UnknownJob(id.to_string())),
                 Some(job) if job.status.is_terminal() => return Ok(()),
+                Some(_) if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) => return Ok(()),
                 Some(_) if Instant::now() >= deadline => return Ok(()),
                 Some(_) => std::thread::sleep(Duration::from_millis(20)),
             }
@@ -660,9 +669,14 @@ fn denial_mode_of(process: &dyn JobProcess) -> Option<&'static str> {
 /// One job tool call: dsh's byte-exact answer and error flag. The three
 /// tools share the registry of the session; `arguments` is the raw call
 /// arguments.
-pub fn job_tool(name: &str, arguments: &str, jobs: &mut JobRegistry) -> (String, bool) {
+pub fn job_tool(
+    name: &str,
+    arguments: &str,
+    jobs: &mut JobRegistry,
+    stop: Option<&AtomicBool>,
+) -> (String, bool) {
     match name {
-        "job_output" => job_output(arguments, jobs),
+        "job_output" => job_output(arguments, jobs, stop),
         "job_list" => job_list(jobs),
         "job_kill" => job_kill(arguments, jobs),
         other => (
@@ -674,7 +688,11 @@ pub fn job_tool(name: &str, arguments: &str, jobs: &mut JobRegistry) -> (String,
 
 /// `job_output`: validate (dsh's schema messages), wait when asked, read, and
 /// render the delta plus the status line (tool-jobs `render`).
-fn job_output(arguments: &str, jobs: &mut JobRegistry) -> (String, bool) {
+fn job_output(
+    arguments: &str,
+    jobs: &mut JobRegistry,
+    stop: Option<&AtomicBool>,
+) -> (String, bool) {
     let args = match parse_args(arguments) {
         Ok(args) => args,
         Err(message) => return (message, true),
@@ -712,7 +730,7 @@ fn job_output(arguments: &str, jobs: &mut JobRegistry) -> (String, bool) {
     if wait {
         // A timed-out wait is not an error: the job keeps running and the
         // read below renders its live status (tool-jobs `wait` + `read`).
-        let _ = jobs.wait(&job_id, Duration::from_millis(wait_ms));
+        let _ = jobs.wait(&job_id, Duration::from_millis(wait_ms), stop);
     }
     match jobs.read(&job_id) {
         Ok(read) => (render_job_output(&read), false),
@@ -935,6 +953,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+    use std::sync::Arc;
 
     // -------------------------------------------------------------------------
     // The fake process
@@ -1147,7 +1166,7 @@ mod tests {
         state.borrow_mut().out = b"hello\n".to_vec();
         settle_now(&state, 0);
         let args = format!(r#"{{"job_id":"{id}","wait":true}}"#);
-        let (text, is_error) = job_tool("job_output", &args, &mut jobs);
+        let (text, is_error) = job_tool("job_output", &args, &mut jobs, None);
         assert!(!is_error);
         assert_eq!(text, "hello\n[status: completed, exit code: 0]");
     }
@@ -1157,11 +1176,11 @@ mod tests {
         let mut jobs = registry();
         let (id, state) = start_fake(&mut jobs, "run");
         state.borrow_mut().out = b"partial".to_vec();
-        let (text, is_error) = job_tool("job_output", &output_args(&id), &mut jobs);
+        let (text, is_error) = job_tool("job_output", &output_args(&id), &mut jobs, None);
         assert!(!is_error);
         assert_eq!(text, "partial\n[status: running]");
         // The second read: the cursor advanced, nothing new arrived.
-        let (text, is_error) = job_tool("job_output", &output_args(&id), &mut jobs);
+        let (text, is_error) = job_tool("job_output", &output_args(&id), &mut jobs, None);
         assert!(!is_error);
         assert_eq!(text, "(no new output)\n[status: running]");
     }
@@ -1172,7 +1191,7 @@ mod tests {
         let (id, state) = start_fake(&mut jobs, "false");
         settle_now(&state, 3);
         let args = format!(r#"{{"job_id":"{id}","wait":true}}"#);
-        let (text, is_error) = job_tool("job_output", &args, &mut jobs);
+        let (text, is_error) = job_tool("job_output", &args, &mut jobs, None);
         assert!(!is_error);
         // dsh: a nonzero command exit is `completed`, never `failed`.
         assert_eq!(text, "(no new output)\n[status: completed, exit code: 3]");
@@ -1231,10 +1250,30 @@ mod tests {
         let mut jobs = registry();
         let (id, _state) = start_fake(&mut jobs, "sleep 60");
         let args = format!(r#"{{"job_id":"{id}","wait":true,"timeout_ms":60}}"#);
-        let (text, is_error) = job_tool("job_output", &args, &mut jobs);
+        let (text, is_error) = job_tool("job_output", &args, &mut jobs, None);
         assert!(!is_error);
         // The job keeps running: the read renders its live status.
         assert_eq!(text, "(no new output)\n[status: running]");
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_of_job_output_and_leaves_the_job_running() {
+        let mut jobs = registry();
+        let (id, _state) = start_fake(&mut jobs, "sleep 60");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopger = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            stopger.store(true, Ordering::SeqCst);
+        });
+        let args = format!(r#"{{"job_id":"{id}","wait":true,"timeout_ms":20000}}"#);
+        let started = Instant::now();
+        let (text, is_error) = job_tool("job_output", &args, &mut jobs, Some(&stop));
+        // The wait ends with the stop, like a timed-out one: no error, and
+        // the job keeps running.
+        assert!(started.elapsed() < Duration::from_secs(5), "wait took {:?}", started.elapsed());
+        assert!(!is_error);
+        assert!(text.ends_with("[status: running]"), "text: {text}");
     }
 
     // -------------------------------------------------------------------------
@@ -1253,7 +1292,7 @@ mod tests {
         state.borrow_mut().out = filler.into_bytes();
         settle_now(&state, 0);
         let args = format!(r#"{{"job_id":"{id}","wait":true}}"#);
-        let (text, is_error) = job_tool("job_output", &args, &mut jobs);
+        let (text, is_error) = job_tool("job_output", &args, &mut jobs, None);
         assert!(!is_error);
         // The answer stays within the bash limit: the kept tail plus the
         // note plus the status line, and nothing of the dropped head.
@@ -1339,7 +1378,7 @@ mod tests {
         let mut jobs = registry();
         let (id, state) = start_fake(&mut jobs, "sleep 60");
         let args = format!(r#"{{"job_id":"{id}","reason":"no longer needed"}}"#);
-        let (text, is_error) = job_tool("job_kill", &args, &mut jobs);
+        let (text, is_error) = job_tool("job_kill", &args, &mut jobs, None);
         assert!(!is_error);
         assert_eq!(text, format!("requested cancellation of job {id}"));
         assert!(state.borrow().killed, "the kill reached the process");
@@ -1358,7 +1397,7 @@ mod tests {
             settled.data["detail"],
             "signal: SIGTERM; no longer needed"
         );
-        let (text, is_error) = job_tool("job_output", &output_args(&id), &mut jobs);
+        let (text, is_error) = job_tool("job_output", &output_args(&id), &mut jobs, None);
         assert!(!is_error);
         assert_eq!(
             text,
@@ -1373,7 +1412,7 @@ mod tests {
         settle_now(&state, 0);
         jobs.sweep();
         let args = format!(r#"{{"job_id":"{id}"}}"#);
-        let (text, is_error) = job_tool("job_kill", &args, &mut jobs);
+        let (text, is_error) = job_tool("job_kill", &args, &mut jobs, None);
         assert!(!is_error);
         assert_eq!(
             text,
@@ -1392,7 +1431,7 @@ mod tests {
         let (id_two, state_two) = start_fake(&mut jobs, "two");
         settle_now(&state_two, 0);
         jobs.sweep();
-        let (text, is_error) = job_tool("job_list", "{}", &mut jobs);
+        let (text, is_error) = job_tool("job_list", "{}", &mut jobs, None);
         assert!(!is_error);
         // dsh's line: `${id} [${kind}] ${status} — ${label}`, em dash.
         assert_eq!(
@@ -1404,7 +1443,7 @@ mod tests {
     #[test]
     fn job_list_of_an_empty_session_says_so() {
         let mut jobs = registry();
-        let (text, is_error) = job_tool("job_list", "{}", &mut jobs);
+        let (text, is_error) = job_tool("job_list", "{}", &mut jobs, None);
         assert!(!is_error);
         assert_eq!(text, "(no background jobs)");
     }
@@ -1465,13 +1504,13 @@ mod tests {
             assert_eq!(event.data["detail"], "signal: SIGTERM; owner disposed");
         }
         // The session's list is empty afterwards.
-        let (text, _is_error) = job_tool("job_list", "{}", &mut jobs);
+        let (text, _is_error) = job_tool("job_list", "{}", &mut jobs, None);
         assert_eq!(text, "(no background jobs)");
         // And the ids are gone: a read answers unknown.
-        let (text, is_error) = job_tool("job_output", &output_args(&id_one), &mut jobs);
+        let (text, is_error) = job_tool("job_output", &output_args(&id_one), &mut jobs, None);
         assert!(is_error);
         assert_eq!(text, format!("Error: unknown job {id_one}"));
-        let (text, is_error) = job_tool("job_output", &output_args(&id_two), &mut jobs);
+        let (text, is_error) = job_tool("job_output", &output_args(&id_two), &mut jobs, None);
         assert!(is_error);
         assert_eq!(text, format!("Error: unknown job {id_two}"));
     }
@@ -1506,30 +1545,30 @@ mod tests {
             ),
         ];
         for (tool, args, prefix) in cases {
-            let (text, is_error) = job_tool(tool, args, &mut jobs);
+            let (text, is_error) = job_tool(tool, args, &mut jobs, None);
             assert!(is_error, "{tool} {args}");
             assert!(text.starts_with(prefix), "{tool} {args}: {text}");
         }
         let (id, _state) = start_fake(&mut jobs, "run");
         let args = format!(r#"{{"job_id":"{id}","wait":"yes"}}"#);
-        let (text, is_error) = job_tool("job_output", &args, &mut jobs);
+        let (text, is_error) = job_tool("job_output", &args, &mut jobs, None);
         assert!(is_error);
         assert_eq!(text, "Error: invalid arguments: \"wait\" must be a boolean");
         let args = format!(r#"{{"job_id":"{id}","timeout_ms":0}}"#);
-        let (text, is_error) = job_tool("job_output", &args, &mut jobs);
+        let (text, is_error) = job_tool("job_output", &args, &mut jobs, None);
         assert!(is_error);
         assert_eq!(
             text,
             "Error: invalid arguments: invalid timeout_ms: expected a positive number of milliseconds, got 0"
         );
         let args = format!(r#"{{"job_id":"{id}","reason":5}}"#);
-        let (text, is_error) = job_tool("job_kill", &args, &mut jobs);
+        let (text, is_error) = job_tool("job_kill", &args, &mut jobs, None);
         assert!(is_error);
         assert_eq!(text, "Error: invalid arguments: \"reason\" must be a string");
-        let (text, is_error) = job_tool("job_output", r#"{"job_id":"bash-0000000000000000"}"#, &mut jobs);
+        let (text, is_error) = job_tool("job_output", r#"{"job_id":"bash-0000000000000000"}"#, &mut jobs, None);
         assert!(is_error);
         assert_eq!(text, "Error: unknown job bash-0000000000000000");
-        let (text, is_error) = job_tool("job_kill", r#"{"job_id":"bash-0000000000000000"}"#, &mut jobs);
+        let (text, is_error) = job_tool("job_kill", r#"{"job_id":"bash-0000000000000000"}"#, &mut jobs, None);
         assert!(is_error);
         assert_eq!(text, "Error: unknown job bash-0000000000000000");
     }

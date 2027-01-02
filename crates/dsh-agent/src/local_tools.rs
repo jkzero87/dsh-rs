@@ -1747,8 +1747,12 @@ impl LocalTools {
             // and a stray call answers like every unknown tool.
             "job_output" | "job_list" | "job_kill" => match &self.jobs {
                 Some(jobs) => {
-                    let (content, is_error) =
-                        crate::jobs::job_tool(&call.name, &call.arguments, &mut jobs.borrow_mut());
+                    let (content, is_error) = crate::jobs::job_tool(
+                        &call.name,
+                        &call.arguments,
+                        &mut jobs.borrow_mut(),
+                        self.interrupted.as_deref(),
+                    );
                     (content, is_error, Vec::new())
                 }
                 None => (
