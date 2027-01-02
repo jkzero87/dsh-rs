@@ -149,6 +149,39 @@ pub struct ToolInfo {
     /// `new_string` and `replace_all` (false when missing) from its
     /// arguments. `Some` only for `edit` calls that carry both strings.
     pub edit: Option<FileEdit>,
+    /// Tool call time piece 1: when the call started — the `tool/call`
+    /// event's time, the same value `Item.time` takes — and, once the
+    /// call ends, how long it took in ms (the result event's time minus
+    /// the call's). `duration_ms` stays `None` while the call runs; a
+    /// missing event time leaves the field `None` and the row shows no
+    /// time. [`tool_time_text`] renders the pair.
+    pub started_at: Option<u64>,
+    pub duration_ms: Option<u64>,
+}
+
+/// Tool call time piece 1: the time text a tool row shows — `None` under
+/// 5 s, then whole seconds ("12 s"), and from one minute minutes with
+/// zero-padded seconds ("1m 05s"). A running call measures from
+/// `started_at` to `now_ms` (the caller passes the current tick's time;
+/// `None` there shows nothing); an ended call uses `duration_ms` and
+/// shows text only when it took 5 s or more.
+pub fn tool_time_text(tool: &ToolInfo, now_ms: Option<u64>) -> Option<String> {
+    let millis = match tool.duration_ms {
+        Some(duration) => Some(duration),
+        None => match (tool.started_at, now_ms) {
+            (Some(start), Some(now)) => now.checked_sub(start),
+            _ => None,
+        },
+    }?;
+    if millis < 5_000 {
+        return None;
+    }
+    let seconds = millis / 1000;
+    Some(if seconds < 60 {
+        format!("{seconds} s")
+    } else {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    })
 }
 
 /// File panel part 2: what an `edit` call changes — the text it replaces
@@ -1513,6 +1546,11 @@ impl ChatState {
                         job: None,
                         file,
                         edit,
+                        // Tool call time piece 1: the call starts at its
+                        // own event time — the same value the row's `time`
+                        // takes below — with no duration yet.
+                        started_at: self.last_event_millis,
+                        duration_ms: None,
                     }),
                     open: false,
                     approval: None,
@@ -1545,6 +1583,21 @@ impl ChatState {
                     .unwrap_or(false)
                     || data.get("error").is_some();
                 if let Some(&idx) = self.tool_index.get(call_id) {
+                    // Tool call time piece 1: the call's time is the item's
+                    // `time` (set at `tool/call`); the duration is this
+                    // result's event time minus it. A missing time leaves
+                    // the duration as it is.
+                    let duration = match (self.items[idx].time, self.last_event_millis) {
+                        (Some(call_time), Some(result_time)) => {
+                            Some(result_time.saturating_sub(call_time))
+                        }
+                        _ => None,
+                    };
+                    if let Some(duration) = duration {
+                        if let Some(tool) = &mut self.items[idx].tool {
+                            tool.duration_ms = Some(duration);
+                        }
+                    }
                     // Window dock task STEP 4: the result's event time —
                     // a grouped run ends its clock at its last result.
                     self.items[idx].time = self.last_event_millis;

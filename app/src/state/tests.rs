@@ -2922,6 +2922,8 @@ fn step_tool(name: &str, status: ToolStatus, time: Option<u64>) -> Item {
             job: None,
             file: None,
             edit: None,
+            started_at: None,
+            duration_ms: None,
         }),
         open: false,
         approval: None,
@@ -3192,4 +3194,127 @@ fn open_and_close_survive_new_messages() {
     // A second click closes it.
     assert!(!st.toggle_step_run(0));
     assert!(!st.step_run_open(0));
+}
+
+// ---- Tool call time piece 1: the row's time text -------------------
+
+/// Tool call time piece 1, fixed times only (no waiting): a `tool/call`
+/// and its `tool/result` at known milliseconds; the text comes from
+/// `tool_time_text` on the folded state.
+#[test]
+fn tool_time_text_shows_only_five_seconds_and_up() {
+    let event = |millis: u64, ty: &str, data: Value| {
+        json!({ "type": ty, "seq": 1, "time": millis, "data": data })
+    };
+    let call = |millis: u64, call_id: &str| {
+        event(
+            millis,
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": call_id, "name": "bash",
+                    "arguments": {} }),
+        )
+    };
+    let result = |millis: u64, call_id: &str| {
+        event(
+            millis,
+            "tool/result",
+            json!({ "turn": 1, "step": 1, "message": { "role": "tool",
+                    "toolCallId": call_id, "isError": false,
+                    "content": [ { "type": "text", "text": "ok" } ] } }),
+        )
+    };
+    let tool_of = |st: &ChatState| st.items[0].tool.clone().expect("the tool row");
+
+    // 4 s running → nothing.
+    let mut st = ChatState::new("");
+    st.apply(AppMsg::Event(call(10_000, "c1")));
+    let tool = tool_of(&st);
+    assert_eq!(tool.started_at, Some(10_000), "the call keeps its event time");
+    assert_eq!(tool.duration_ms, None, "a running call has no duration yet");
+    assert_eq!(
+        tool_time_text(&tool, Some(14_000)),
+        None,
+        "4 s running shows nothing"
+    );
+
+    // 12 s ended → "12 s".
+    let mut st = ChatState::new("");
+    st.apply(AppMsg::Event(call(10_000, "c1")));
+    st.apply(AppMsg::Event(result(22_000, "c1")));
+    let tool = tool_of(&st);
+    assert_eq!(tool.duration_ms, Some(12_000), "result time minus call time");
+    assert_eq!(
+        tool_time_text(&tool, None),
+        Some("12 s".to_string()),
+        "12 s ended shows its seconds"
+    );
+
+    // 65 s ended → "1m 05s".
+    let mut st = ChatState::new("");
+    st.apply(AppMsg::Event(call(10_000, "c1")));
+    st.apply(AppMsg::Event(result(75_000, "c1")));
+    let tool = tool_of(&st);
+    assert_eq!(
+        tool_time_text(&tool, None),
+        Some("1m 05s".to_string()),
+        "from one minute, minutes with zero-padded seconds"
+    );
+
+    // 3 s ended → nothing.
+    let mut st = ChatState::new("");
+    st.apply(AppMsg::Event(call(10_000, "c1")));
+    st.apply(AppMsg::Event(result(13_000, "c1")));
+    let tool = tool_of(&st);
+    assert_eq!(tool.duration_ms, Some(3_000));
+    assert_eq!(
+        tool_time_text(&tool, None),
+        None,
+        "an ended call under 5 s shows nothing"
+    );
+}
+
+/// Tool call time piece 1: a session read again from disk replays the
+/// same events through `apply_event`, so the final times match the live
+/// ones — the row keeps its `time` and the call keeps both fields.
+#[test]
+fn tool_time_survives_a_reload_of_the_same_events() {
+    let event = |millis: u64, ty: &str, data: Value| {
+        json!({ "type": ty, "seq": 1, "time": millis, "data": data })
+    };
+    let events = vec![
+        event(
+            10_000,
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "c1", "name": "bash",
+                    "arguments": {} }),
+        ),
+        event(
+            75_000,
+            "tool/result",
+            json!({ "turn": 1, "step": 1, "message": { "role": "tool",
+                    "toolCallId": "c1", "isError": false,
+                    "content": [ { "type": "text", "text": "ok" } ] } }),
+        ),
+    ];
+    let fold = |events: Vec<Value>| {
+        let mut st = ChatState::new("");
+        for env in events {
+            st.apply(AppMsg::Event(env));
+        }
+        st
+    };
+    let live = fold(events.clone());
+    let replay = fold(events);
+    assert_eq!(
+        live.items[0].time,
+        replay.items[0].time,
+        "the row keeps the same event time on reload"
+    );
+    let live_tool = live.items[0].tool.as_ref().expect("the tool row");
+    let replay_tool = replay.items[0].tool.as_ref().expect("the tool row");
+    assert_eq!(live_tool.started_at, replay_tool.started_at);
+    assert_eq!(live_tool.duration_ms, replay_tool.duration_ms);
+    assert_eq!(live_tool.started_at, Some(10_000));
+    assert_eq!(live_tool.duration_ms, Some(65_000));
+    assert_eq!(live.items[0].time, Some(75_000));
 }

@@ -258,6 +258,8 @@ async fn a_selection_keeps_the_close_button_inside_the_window(cx: &mut TestAppCo
                             new: new.to_string(),
                             all: false,
                         }),
+                        started_at: None,
+                        duration_ms: None,
                     }),
                     open: false,
                     approval: None,
