@@ -321,78 +321,71 @@ pub(crate) fn clamp_title(title: &str, line_width: f32, measure: impl Fn(char) -
     if lines <= 2 {
         return title.to_string();
     }
-    // The cut from the same breaks: line 1 is what the walk put on its
-    // first line — trailing whitespace trimmed, gpui drops it at a break
-    // — and line 2 continues at the same place with the ellipsis's width
-    // taken off the line (the budget). The pieces of one broken segment
-    // join without a space; whole segments join as they stand — a
-    // segment carries its own trailing space — trimmed at the end.
+    // The cut from the same breaks, as a position in the title: the
+    // clamped title, without its "…", is always an exact beginning of the
+    // original title — only spaces at the end may be missing, nothing is
+    // ever inserted. So the cut works out where line 2's content ends in
+    // the title and takes the title up to there, trimmed at the end
+    // (gpui drops trailing whitespace at a break). Line 1 ends at l1_end,
+    // the walk's own break; the ellipsis's width is taken off the line
+    // (the budget) for what line 2 carries. The segments tile the title
+    // exactly, so a position is the sum of the lengths of the segments
+    // before it plus an offset inside its segment.
     let ellipsis_w = measure('…');
     let budget = line_width - ellipsis_w;
     let (cut_seg, cut_off) = line1_end.unwrap_or((0, 0));
     let l1_end = segs[..cut_seg].iter().map(|s| s.text.len()).sum::<usize>() + cut_off;
-    let mut out = title[..l1_end].trim_end().to_string();
-    let mut second = String::new();
-    let mut used2 = 0.;
+    let cut_pos;
     if cut_off > 0 {
         // Line 1 ended inside segment cut_seg: its characters continue on
         // line 2 up to the budget; when the segment ends there, the
         // segments after it can join while they fit.
+        let seg_text = segs[cut_seg].text;
+        let mut used2 = 0.;
+        let mut end_off = seg_text.len();
         let mut word_ended = true;
-        for (_, ch) in segs[cut_seg].text[cut_off..].char_indices() {
+        for (jx, ch) in seg_text[cut_off..].char_indices() {
             let cw = measure(ch);
             if used2 + cw > budget {
                 word_ended = false;
+                end_off = cut_off + jx;
                 break;
             }
-            second.push(ch);
             used2 += cw;
         }
         if word_ended {
-            for seg in segs[cut_seg + 1..].iter() {
+            let mut ix = cut_seg + 1;
+            while ix < segs.len() {
+                let seg = &segs[ix];
                 if seg.width > line_width || used2 + seg.width > budget {
                     break;
                 }
-                second.push_str(seg.text);
                 used2 += seg.width;
+                ix += 1;
             }
-        }
-    } else if cut_seg < segs.len() && segs[cut_seg].width > line_width {
-        // A segment wider than the line that opens line 2 is broken
-        // between characters: its characters fill line 2 up to the
-        // ellipsis.
-        for (_, ch) in segs[cut_seg].text.char_indices() {
-            let cw = measure(ch);
-            if used2 + cw > budget {
-                break;
-            }
-            second.push(ch);
-            used2 += cw;
+            cut_pos = segs[..ix].iter().map(|s| s.text.len()).sum::<usize>();
+        } else {
+            cut_pos = l1_end + (end_off - cut_off);
         }
     } else {
-        // Whole segments fill line 2 while they fit with the ellipsis;
-        // when not even one does, line 2 goes and the ellipsis follows
-        // line 1's last word.
+        // Whole segments fill line 2 while they fit with the ellipsis; a
+        // segment wider than the line never fits (gpui breaks it between
+        // characters and the ellipsis then pushes it to a third line — the
+        // GPUI wrapper test), so when not even one does, line 2 is empty
+        // and the cut stays at the walk's line-1 break.
+        let mut used2 = 0.;
         let mut ix = cut_seg;
         while ix < segs.len() {
             let seg = &segs[ix];
             if used2 + seg.width > budget {
                 break;
             }
-            second.push_str(seg.text);
             used2 += seg.width;
             ix += 1;
         }
+        cut_pos = segs[..ix].iter().map(|s| s.text.len()).sum::<usize>();
     }
-    let second = second.trim_end();
-    if !second.is_empty() {
-        if cut_off > 0 {
-            out.push_str(second);
-        } else {
-            out.push(' ');
-            out.push_str(second);
-        }
-    }
+    let mut out = title[..cut_pos].trim_end().to_string();
     out.push('…');
     out
 }

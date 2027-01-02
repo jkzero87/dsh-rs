@@ -226,12 +226,14 @@ fn the_sidebar_title_clamps_to_two_lines_at_a_word_with_an_ellipsis() {
     // next word ("pq") no longer fits with the ellipsis.
     assert_eq!(clamp_title("ab x y z pq", line, measure), "ab x y z…");
     // The segment "cdef " is 45 px, wider than the 40 px line, so the
-    // count breaks it between characters (gpui breaks a word wider than
-    // the line at a grapheme boundary) and the cut breaks at the same
-    // place: line 2 takes "cde" up to the ellipsis ("cde…" is 40 px, the
-    // line). The old expectation "ab…" dropped line 2 entirely — the cut
-    // breaking where the count did not.
-    assert_eq!(clamp_title("ab cdef gh", line, measure), "ab cde…");
+    // count breaks it between characters and line 2 of the count is its
+    // first four. The cut takes no character of it: GPUI's wrapper draws
+    // "ab cde…" in three lines at the 40 px column (the ellipsis pushes
+    // "cde" off line 2) and "ab…" in one, so the clamp keeps "ab…" — the
+    // expectation GPUI supports (the GPUI line-wrapper test,
+    // sidebar_test.rs). The old expectation "ab…" dropped line 2 without
+    // reason; the one 1925a6f put ("ab cde…") GPUI draws as three lines.
+    assert_eq!(clamp_title("ab cdef gh", line, measure), "ab…");
     // A single word longer than the line is broken between characters:
     // line 1 keeps "abcd", line 2 the continuation up to the ellipsis —
     // "efgh" is 40 px and the budget is 30, so line 2 keeps "efg".
@@ -253,18 +255,19 @@ fn the_sidebar_title_clamps_to_two_lines_at_a_word_with_an_ellipsis() {
     // The path opening the title: gpui breaks after "/", so "/" is a
     // segment of its own and line 1 is just "/" (10 px); "home/" (50 px)
     // is wider than the 40 px line, so the count breaks it between
-    // characters and the cut breaks at the same place: line 2 fills "hom"
-    // up to the ellipsis. gpui draws "/ hom…" as two lines: "/" (with the
-    // space, 15 px) and "hom…" (40 px). The old expectation "/home/j…"
-    // came from the word walk and gpui draws it as three lines ("home/"
-    // does not fit the 40 px line and breaks between characters).
+    // characters, and the cut takes no character of it — GPUI's wrapper
+    // draws "/hom…" in three lines at the 40 px column, as it does "ab
+    // cde…". The clamp is "/…": an exact beginning of the title, with no
+    // space inserted where the title has none (the 1925a6f expectation
+    // "/ hom…" did; "/home/j…" came from the word walk and gpui draws it
+    // as three lines: "home/" does not fit the 40 px line).
     assert_eq!(
         clamp_title(
             "/home/jkzero/dsh-rs/crates/dsh-agent/src/main.rs now",
             line,
             measure
         ),
-        "/ hom…"
+        "/…"
     );
 }
 
@@ -277,9 +280,12 @@ fn the_sidebar_title_clamps_the_reported_title_at_the_sidebar_width() {
     // 1 (125 of 176); "think_measure.py " (165) starts line 2 and the
     // title runs to five lines, so the cut breaks at the walk's own line-1
     // break — after "tools/" — and line 2 takes the whole segment (165 of
-    // the 166 px budget) — "(Python " no longer fits. gpui draws the
-    // clamp as two lines: "Create tools/" (125) and "think_measure.py…"
-    // (170, a break after "/" keeps "tools/" whole).
+    // the 166 px budget) — "(Python " no longer fits. The clamp is an
+    // exact beginning of the title up to "think_measure.py", with no space
+    // inserted where the title has none (the old expectation inserted one
+    // after "tools/"). gpui draws it as two lines: "Create tools/" (125)
+    // and "think_measure.py…" (170, a break after "/" keeps "tools/"
+    // whole).
     fn measure(ch: char) -> f32 {
         if ch == ' ' {
             5.
@@ -293,8 +299,40 @@ fn the_sidebar_title_clamps_the_reported_title_at_the_sidebar_width() {
     let title = "Create tools/think_measure.py (Python standard library only, one file): ...";
     assert_eq!(
         clamp_title(title, line, measure),
-        "Create tools/ think_measure.py…"
+        "Create tools/think_measure.py…"
     );
+}
+
+#[test]
+fn the_clamped_title_is_always_an_exact_beginning_of_the_title() {
+    // The rule (Juan 2027-01-01): the clamped title, without its "…", is
+    // always an exact beginning of the original title — only spaces at the
+    // end may be missing, nothing is ever inserted. Over the titles and
+    // widths of the GPUI line-wrapper test (sidebar_test.rs) and the fake
+    // font of the clamp tests above.
+    fn measure(ch: char) -> f32 {
+        if ch == ' ' {
+            5.
+        } else {
+            10.
+        }
+    }
+    let titles = [
+        "Create tools/think_measure.py (Python standard library only, one file): ...",
+        "Review /home/jkzero/dsh-rs/crates/dsh-agent/src/main.rs now",
+        "Fix the /home and the .config folders of dsh-pair in the two-agent window",
+        "Supercalifragilisticexpialidociousantidisestablishmentarianism",
+    ];
+    for &title in titles.iter() {
+        for &width in [176., 200., 236., 300.].iter() {
+            let out = clamp_title(title, width, measure);
+            let head = out.strip_suffix('…').unwrap_or(&out);
+            assert!(
+                title.starts_with(head),
+                "the clamp is not a beginning of the title: {title:?} at {width} gave {out:?}"
+            );
+        }
+    }
 }
 
 #[test]

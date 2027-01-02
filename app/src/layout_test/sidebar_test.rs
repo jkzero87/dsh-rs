@@ -143,6 +143,67 @@ async fn the_reported_title_stays_inside_the_sidebar_card(cx: &mut TestAppContex
     .unwrap();
 }
 
+use gpui::{IndentAdjustment, LineFragment};
+
+use crate::sidebar::clamp_title;
+
+/// The sidebar clamp under GPUI itself (the clamp-title task): `clamp_title`
+/// cuts a title that does not fit two lines, and a cut title that GPUI's own
+/// line wrapper draws must still take at most two lines — the row's
+/// `line_clamp(2)` cannot hide a third. So each title is clamped at the
+/// title-column widths and handed to GPUI's own wrapper (`wrap_line`, the
+/// wrapper every drawn line goes through) at the sidebar title's real font:
+/// Dosis at weight 700 and the body size (`DOSSIS_FAMILY` + `FontWeight::BOLD`
+/// + `TEXT_BODY`, theme.rs — the pair `task_row_children` styles the title
+/// with and `sidebar.rs` measures every character with). The widths are
+/// title-column widths: 176 is the minimum sidebar (240 less
+/// `SIDEBAR_TITLE_COLUMN_OFFSET`, rows.rs), the rest wider sidebars.
+#[gpui_kit::test]
+fn the_clamped_sidebar_title_wraps_to_at_most_two_lines_under_gpui(
+    cx: &mut TestAppContext,
+) {
+    let ts = cx.update(|app| app.text_system().clone());
+    crate::theme::register_embedded_fonts(&ts).expect("the embedded fonts must register");
+    // The row's font, resolved the way sidebar.rs resolves it.
+    let mut title_font = font(crate::theme::DOSSIS_FAMILY);
+    title_font.weight = FontWeight::BOLD;
+    let font_id = ts.resolve_font(&title_font);
+    let ts_measure = ts.clone();
+    let measure = move |ch: char| -> f32 {
+        ts_measure
+            .advance(font_id, crate::theme::TEXT_BODY, ch)
+            .map(|size| f32::from(size.width))
+            .unwrap_or(0.)
+    };
+    let titles = [
+        "Create tools/think_measure.py (Python standard library only, one file): ...",
+        "Review /home/jkzero/dsh-rs/crates/dsh-agent/src/main.rs now",
+        "Fix the /home and the .config folders of dsh-pair in the two-agent window",
+        "Supercalifragilisticexpialidociousantidisestablishmentarianism",
+    ];
+    for width in [176., 200., 236., 300.] {
+        for title in titles {
+            let clamped = clamp_title(title, width, &measure);
+            // GPUI's own wrapper over the clamped title at the column
+            // width; the boundaries are the line breaks it draws at.
+            let mut wrapper = ts.line_wrapper(title_font.clone(), crate::theme::TEXT_BODY);
+            let breaks: Vec<usize> = wrapper
+                .wrap_line(
+                    &[LineFragment::text(&clamped)],
+                    px(width),
+                    IndentAdjustment::NoIndent,
+                )
+                .map(|b| b.ix)
+                .collect();
+            let lines = breaks.len() + 1;
+            assert!(
+                lines <= 2,
+                "the clamped title takes {lines} lines at width {width}: {clamped:?} breaks at {breaks:?}"
+            );
+        }
+    }
+}
+
 /// Dock-polish task STEP 3: every text of both tooltips carries an explicit
 /// colour that reads on the card — at least 4.5:1 against `nn_card_solid`,
 /// the surface both cards draw on. [`row_tooltip_lines`] and
