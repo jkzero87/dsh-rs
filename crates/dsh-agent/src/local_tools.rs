@@ -242,7 +242,7 @@ impl LocalTools {
             images_dir: None,
             protect_dir: None,
             system_changes_seen: Vec::new(),
-            repeat_runs: Rc::new(RefCell::new(RepeatRuns::new())),
+            repeat_runs: Rc::new(RefCell::new(RepeatRuns::default())),
         }
     }
 

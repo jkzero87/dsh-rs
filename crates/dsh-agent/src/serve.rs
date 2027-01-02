@@ -4176,7 +4176,7 @@ fn ensure_runtime<'a>(
                 jobs: Rc::new(RefCell::new(JobRegistry::new(session_id.to_string()))),
                 // The session's repeat counter: fresh at the start of the
                 // session; the resume piece counts on from the log.
-                repeat_runs: Rc::new(RefCell::new(RepeatRuns::new())),
+                repeat_runs: Rc::new(RefCell::new(RepeatRuns::default())),
                 // STEP 3: a session starts without a priced basis; its first
                 // turn's last priced response fills it in.
                 last_basis: None,
@@ -4433,7 +4433,7 @@ fn resume_session(
             jobs: Rc::new(RefCell::new(JobRegistry::new(session_id.to_string()))),
             // The repeat counter starts fresh here; the resume piece counts
             // on from the log's bash calls and results.
-            repeat_runs: Rc::new(RefCell::new(RepeatRuns::new())),
+            repeat_runs: Rc::new(RefCell::new(RepeatRuns::default())),
             // STEP 3: a session starts without a priced basis; its first
             // turn's last priced response fills it in.
             last_basis: None,
