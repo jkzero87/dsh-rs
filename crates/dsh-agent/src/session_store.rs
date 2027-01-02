@@ -630,10 +630,12 @@ fn commit_name(prompt: &str) -> Option<String> {
 
 /// The last quoted name after the word "commit" on one line, or `None`. The
 /// word matches case-insensitively at a word boundary ("Commit as", "commit
-/// as", never "committed" nor a quoted mention like `"commit"`); the name is
-/// the text between a pair of `"` or `'` quotes that follows it. Names that
-/// start with "STEP" (a task's step line, not a commit) are ignored; of the
-/// names the line carries, the last wins.
+/// as", never "committed" nor a quoted mention like `"commit"`). The name is
+/// the text between a pair of `"` or `'` quotes that follows the word
+/// directly: `Commit as "X"`, or "commit" with at most one of the words "it",
+/// "this", "message", "with" in between (whitespace allowed); a quote farther
+/// away does not count. Names that start with "STEP" (a task's step line, not
+/// a commit) are ignored; of the names the line carries, the last wins.
 fn commit_name_on_line(line: &str) -> Option<String> {
     let chars: Vec<char> = line.chars().collect();
     let word = ['c', 'o', 'm', 'm', 'i', 't'];
@@ -661,12 +663,34 @@ fn commit_name_on_line(line: &str) -> Option<String> {
         if start > 0 && (chars[start - 1] == '"' || chars[start - 1] == '\'') {
             continue;
         }
-        // The first quote after the word, then its closing pair.
+        // The quote must follow the word directly: `Commit as "X"`, or
+        // "commit" with at most one of the words "it", "this", "message",
+        // "with" in between (whitespace allowed). A quote farther away does
+        // not count.
         let mut cursor = after;
-        while cursor < chars.len() && chars[cursor] != '"' && chars[cursor] != '\'' {
+        while cursor < chars.len() && chars[cursor].is_whitespace() {
             cursor += 1;
         }
-        if cursor == chars.len() {
+        for connector in ["as", "it", "this", "message", "with"] {
+            let clen: Vec<char> = connector.chars().collect();
+            if cursor + clen.len() > chars.len() {
+                continue;
+            }
+            let holds = chars[cursor..cursor + clen.len()]
+                .iter()
+                .zip(clen.iter())
+                .all(|(got, want)| got.to_ascii_lowercase() == *want)
+                && (cursor + clen.len() == chars.len()
+                    || !is_word_char(chars[cursor + clen.len()]));
+            if holds {
+                cursor += clen.len();
+                while cursor < chars.len() && chars[cursor].is_whitespace() {
+                    cursor += 1;
+                }
+                break;
+            }
+        }
+        if cursor == chars.len() || (chars[cursor] != '"' && chars[cursor] != '\'') {
             continue;
         }
         let quote = chars[cursor];
@@ -2372,4 +2396,35 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     // The era starts in March, so January and February belong to the next
     // calendar year.
     (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_name_ignores_a_quote_that_does_not_follow_the_word() {
+        // "commit" carries a hash, not a quote near it; the quoted command on
+        // a later line is the session's own text, not a commit name.
+        let prompt = "(search_notice.rs, commit bd74a19)\nRun \"cargo test\" and report.";
+        assert_eq!(commit_name(prompt), None);
+        // The label falls to the first sentence of the prompt.
+        assert_eq!(
+            session_label(&[prompt.to_string()], ""),
+            "(search_notice.rs, commit bd74a19)"
+        );
+    }
+
+    #[test]
+    fn commit_name_takes_the_commit_as_quote() {
+        let prompt = "Commit as \"Window: useful sidebar rows and draggable widths\" and push.";
+        assert_eq!(
+            commit_name(prompt).as_deref(),
+            Some("Window: useful sidebar rows and draggable widths")
+        );
+        assert_eq!(
+            session_label(&[prompt.to_string()], ""),
+            "Window: useful sidebar rows and draggable widths"
+        );
+    }
 }
