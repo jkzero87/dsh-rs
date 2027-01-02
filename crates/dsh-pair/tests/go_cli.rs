@@ -1435,6 +1435,57 @@ fn the_final_text_lists_a_check_that_never_ran_as_not_needed() {
     );
 }
 
+/// The final text names the pieces that ended with nothing to change on a
+/// line of their own, right after the tasks line: the title of the plan's
+/// task and the answer when the record carries one. The done list never
+/// carries them. The Summary is made by hand; no server runs.
+#[test]
+fn the_final_text_names_the_pieces_with_no_change() {
+    let plan = dsh_pair::plan::Plan::parse(
+        r#"{"goal": "ship", "tasks": [{"title": "run the test 30 times", "request": "r", "files": ["a.txt"], "minutes": 1, "review": false}]}"#,
+    )
+    .unwrap();
+    let summary = dsh_pair::pair::Summary {
+        board: dsh_pair::Board::new(),
+        joins: 0,
+        reviews: 0,
+        fixes: 0,
+        times: [None, None],
+        pieces: vec![],
+        ahead: vec![],
+        checks: vec![],
+        set_aside: vec![],
+        no_change: vec![(0, Some("30 of 30, nothing to commit".to_string()))],
+        stopped: None,
+    };
+    let text =
+        dsh_pair::gocmd::build_final_text(&plan, &summary, &[], &[], 1.0, &None, &[]);
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("no change:"))
+        .unwrap_or_else(|| panic!("no no-change line in: {text}"));
+    assert_eq!(
+        line,
+        "no change: run the test 30 times; it said: 30 of 30, nothing to commit"
+    );
+    // The line comes right after the tasks line.
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("tasks done:"))
+        .unwrap_or_else(|| panic!("no tasks line in: {text}"));
+    assert_eq!(
+        lines[at + 1], line,
+        "the no-change line is not after the tasks line: {text}"
+    );
+    // The done list never carries a no-change piece.
+    assert!(
+        !lines[at].contains("run the test 30 times"),
+        "the done list names a no-change piece: {}",
+        lines[at]
+    );
+}
+
 /// The build lines go one after another right after the `checks:` line, in
 /// the order of the commands, and before the rest of the text.
 #[test]

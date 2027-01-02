@@ -1003,9 +1003,24 @@ pub fn build_final_text(
             .collect();
         Some(format!("set aside: {}", list.join("; ")))
     };
+    // One line per piece that ended with nothing to change, right after the
+    // tasks line, in board order: the title of the plan's task, and the
+    // answer when the record carries one.
+    let no_change_lines: Vec<String> = summary
+        .no_change
+        .iter()
+        .map(|(id, answer)| match answer {
+            Some(answer) => format!(
+                "no change: {}; it said: {answer}",
+                plan.tasks[*id].title
+            ),
+            None => format!("no change: {}", plan.tasks[*id].title),
+        })
+        .collect();
     // One line per "after" command, after the checks line: built or failed,
     // as the run reported it.
     let mut parts: Vec<String> = vec![tasks];
+    parts.extend(no_change_lines);
     if let Some(set_aside) = set_aside {
         parts.push(set_aside);
     }
