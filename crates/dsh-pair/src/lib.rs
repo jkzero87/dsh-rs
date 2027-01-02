@@ -112,6 +112,9 @@ pub enum State {
     Fixing,
     ToJoin,
     Joined,
+    /// A piece the worker closed with nothing to change: terminal, never
+    /// open and never on a line; it counts as done.
+    NoChange,
     Stuck,
 }
 
@@ -445,6 +448,20 @@ impl Board {
         } else {
             State::ToJoin
         };
+        Ok(())
+    }
+
+    /// Closes a writing with nothing to change: the task is NoChange, a
+    /// terminal state; it goes to no line and its files stay as declared.
+    /// The writer stays: the piece had one.
+    pub fn no_change(&mut self, id: usize) -> Result<(), BoardError> {
+        if self.states[id] != State::Writing {
+            return Err(BoardError::State {
+                id,
+                state: self.states[id],
+            });
+        }
+        self.states[id] = State::NoChange;
         Ok(())
     }
 

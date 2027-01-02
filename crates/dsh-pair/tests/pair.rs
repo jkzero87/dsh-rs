@@ -466,6 +466,7 @@ fn the_final_text_says_passed_with_the_count_of_before_failures() {
             CheckEnd::Failed,
         ],
         set_aside: vec![],
+        no_change: vec![],
         stopped: None,
     };
     let checks = vec![
@@ -532,7 +533,7 @@ fn a_worker_that_fails_twice_on_a_task_stops_the_run_without_hanging() {
 }
 
 /// A worker whose write answers the given text and commits nothing: the
-/// no-commit reason names the last non-empty line of the answer.
+/// piece closes with nothing to change and the record names the answer.
 struct NoCommitWorker {
     answer: String,
 }
@@ -558,8 +559,9 @@ impl Worker for NoCommitWorker {
 }
 
 /// The run of a [`NoCommitWorker`] on one task, in its own thread, with the
-/// channel of the fails-twice test: a hang cannot block the suite.
-fn no_commit_run(answer: String, name: &'static str) -> String {
+/// channel of the fails-twice test: a hang cannot block the suite. The run
+/// ends well: the piece closes with nothing to change.
+fn no_commit_run(answer: String, name: &'static str) -> Summary {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let t = Temp::new(name);
@@ -575,85 +577,229 @@ fn no_commit_run(answer: String, name: &'static str) -> String {
         Err(mpsc::RecvTimeoutError::Timeout) => panic!("the run did not end in 60s"),
         Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the run thread died"),
     };
-    summary.stopped.expect("the run did not stop")
+    assert_eq!(summary.stopped, None, "the run stopped");
+    summary
 }
 
 #[test]
-fn the_no_commit_reason_names_the_whole_answer() {
-    let stopped = no_commit_run(
+fn the_no_change_record_names_the_whole_answer() {
+    let summary = no_commit_run(
         "all set, nothing to commit\n".to_string(),
         "no-commit-short",
     );
-    assert!(
-        stopped.contains("the worker left no commit; it said: all set, nothing to commit"),
-        "reason was: {stopped}"
+    assert_eq!(
+        summary.no_change,
+        vec![(0, Some("all set, nothing to commit".to_string()))],
+        "the record was: {:?}",
+        summary.no_change
     );
 }
 
 #[test]
-fn the_no_commit_reason_keeps_three_lines_on_one_line() {
-    let stopped = no_commit_run(
+fn the_no_change_record_keeps_three_lines_on_one_line() {
+    let summary = no_commit_run(
         "one\ntwo\nthree\n".to_string(),
         "no-commit-three-lines",
     );
-    assert!(
-        stopped.contains("the worker left no commit; it said: one two three"),
-        "reason was: {stopped}"
+    assert_eq!(
+        summary.no_change,
+        vec![(0, Some("one two three".to_string()))],
+        "the record was: {:?}",
+        summary.no_change
     );
 }
 
 #[test]
-fn the_no_commit_reason_carries_only_300_characters_of_a_long_answer() {
-    let stopped = no_commit_run(format!("first line\n{}", "x".repeat(400)), "no-commit-long");
+fn the_no_change_record_carries_only_300_characters_of_a_long_answer() {
+    let summary = no_commit_run(format!("first line\n{}", "x".repeat(400)), "no-commit-long");
     // "first line " is 11 characters, so the cut leaves 289 x's.
-    assert!(
-        stopped.contains(&format!("it said: first line {}", "x".repeat(289))),
-        "reason was: {stopped}"
-    );
-    assert!(
-        !stopped.contains(&"x".repeat(301)),
-        "the reason carries more than 300 characters: {stopped}"
-    );
-}
-
-#[test]
-fn the_no_commit_reason_stays_when_the_answer_has_no_line() {
-    let stopped = no_commit_run("\n   \n".to_string(), "no-commit-empty");
-    assert!(
-        stopped.contains("the worker left no commit"),
-        "reason was: {stopped}"
-    );
-    assert!(
-        !stopped.contains("it said"),
-        "the reason names an empty answer: {stopped}"
+    let want = format!("first line {}", "x".repeat(289));
+    assert_eq!(
+        summary.no_change,
+        vec![(0, Some(want))],
+        "the record was: {:?}",
+        summary.no_change
     );
 }
 
 #[test]
-fn the_no_commit_reason_puts_ask_and_left_lines_first_whole() {
+fn the_no_change_record_has_no_answer_when_the_answer_has_no_line() {
+    let summary = no_commit_run("\n   \n".to_string(), "no-commit-empty");
+    assert_eq!(
+        summary.no_change,
+        vec![(0, None)],
+        "the record was: {:?}",
+        summary.no_change
+    );
+}
+
+#[test]
+fn the_no_change_record_puts_ask_and_left_lines_first_whole() {
     // 500 characters of prose: enough to be cut when it comes last, so the
     // ASK: and LEFT: lines must be moved before it to stay whole.
     let prose = "word ".repeat(100);
-    let stopped = no_commit_run(
+    let summary = no_commit_run(
         format!("{prose}\nASK: may I change the fake server?\nLEFT: the docs\n"),
         "no-commit-ask-left",
     );
+    let record = summary
+        .no_change
+        .first()
+        .and_then(|(_, answer)| answer.clone())
+        .expect("no record");
+    // The two flagged lines stay whole and first; the 500 characters of
+    // prose come last, cut to their 300.
     assert!(
-        stopped.contains("ASK: may I change the fake server?"),
-        "reason was: {stopped}"
+        record.starts_with("ASK: may I change the fake server? LEFT: the docs "),
+        "record was: {record}"
     );
-    assert!(
-        stopped.contains("LEFT: the docs"),
-        "reason was: {stopped}"
-    );
-    let ask_at = stopped.find("ASK:").expect("no ASK line in the reason");
-    let prose_at = stopped
+    let ask_at = record.find("ASK:").expect("no ASK line in the record");
+    let prose_at = record
         .find("word word")
-        .expect("no prose in the reason");
+        .expect("no prose in the record");
     assert!(
         ask_at < prose_at,
-        "the ASK line does not come before the rest of the summary: {stopped}"
+        "the ASK line does not come before the rest of the record: {record}"
     );
+    // 34 + 1 + 14 + 1 characters of the two flagged lines, then the cut
+    // prose: 350 characters in all.
+    assert_eq!(
+        record.chars().count(),
+        350,
+        "the record is not the flagged lines plus the cut prose: {record}"
+    );
+}
+
+/// A worker that commits nothing and answers the given text for one task,
+/// and commits for the others; it counts the writes of each task.
+struct MiddleNoCommit {
+    calls: Mutex<Vec<usize>>,
+    answer: String,
+}
+
+impl Worker for MiddleNoCommit {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        self.calls.lock().unwrap()[task.id] += 1;
+        if task.id == 1 {
+            return Ok(self.answer.clone());
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn a_middle_piece_with_nothing_to_change_closes_and_the_pieces_that_need_it_join() {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let t = Temp::new("middle-no-change");
+        let (_main_repo, hands) = setup(&t);
+        let mut board = Board::new();
+        board.add("one", vec!["a.txt".into()], vec![], false).unwrap();
+        board.add("two", vec!["b.txt".into()], vec![], false).unwrap();
+        board.add("three", vec!["c.txt".into()], vec![1], false).unwrap();
+        let worker = MiddleNoCommit {
+            calls: Mutex::new(vec![0; 3]),
+            answer: "nothing to change here".to_string(),
+        };
+        let summary = run(&hands, board, &worker, &[], Duration::from_secs(60), |_| {}).unwrap();
+        let calls = worker.calls.lock().unwrap().clone();
+        tx.send((summary, calls)).unwrap();
+    });
+    let (summary, calls) = match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(v) => v,
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("the run did not end in 60s"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the run thread died"),
+    };
+    assert_eq!(summary.stopped, None, "the run stopped");
+    // The middle piece closed with nothing to change; the other two joined.
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    assert_eq!(summary.board.state(1), State::NoChange, "task 1");
+    assert_eq!(summary.board.state(2), State::Joined, "task 2");
+    assert!(summary.joins >= 1, "no join ran");
+    // The middle is the no-change record, and its worker ran twice.
+    assert_eq!(
+        summary.no_change,
+        vec![(1, Some("nothing to change here".to_string()))],
+        "the record was: {:?}",
+        summary.no_change
+    );
+    assert_eq!(calls[1], 2, "the middle worker ran {} times", calls[1]);
+    // The no-change piece adds nothing to any line.
+    assert!(
+        summary.board.line(Agent::A).is_empty() && summary.board.line(Agent::B).is_empty(),
+        "a line kept an entry after the joins"
+    );
+}
+
+/// A worker whose write leaves a file uncommitted and ends Ok: uncommitted
+/// files are never the nothing-to-change case, so the run stops on the
+/// second time, as today.
+struct UncommittedWorker;
+
+impl Worker for UncommittedWorker {
+    fn write(&self, _agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        std::fs::write(copy.join(&task.files[0]), format!("{} draft\n", task.id)).unwrap();
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn a_worker_that_leaves_uncommitted_files_twice_stops_the_run() {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let t = Temp::new("uncommitted-twice");
+        let (_main_repo, hands) = setup(&t);
+        let mut board = Board::new();
+        board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+        let summary =
+            run(&hands, board, &UncommittedWorker, &[], Duration::from_secs(60), |_| {}).unwrap();
+        tx.send(summary).unwrap();
+    });
+    let summary = match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(v) => v,
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("the run did not end in 60s"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the run thread died"),
+    };
+    let stopped = summary.stopped.expect("the run did not stop");
+    assert!(
+        stopped.contains("failed twice on task 0") && stopped.contains("uncommitted files"),
+        "reason was: {stopped}"
+    );
+    assert_eq!(summary.board.state(0), State::Ready, "task 0");
+    assert_eq!(summary.no_change, Vec::new(), "a piece closed with nothing to change");
 }
 
 /// A gate that opens once: waiters block on the event, never on time; the

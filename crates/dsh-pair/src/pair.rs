@@ -192,6 +192,10 @@ pub struct Summary {
     pub checks: Vec<CheckEnd>,
     /// The id and title of each piece that ends Stuck, in board order.
     pub set_aside: Vec<(usize, String)>,
+    /// The id and the answer of each piece that ended with nothing to
+    /// change, in board order: the whole answer as one line, cut as the
+    /// answer rules cut it, None when the answer has no non-empty line.
+    pub no_change: Vec<(usize, Option<String>)>,
     /// The reason when the run stopped; None when it ran to its end.
     pub stopped: Option<String>,
 }
@@ -255,6 +259,9 @@ struct Shared {
     ahead_done: [Option<usize>; 2],
     /// Per task: how many times its worker failed.
     fails: Vec<usize>,
+    /// The pieces closed with nothing to change: (id, the answer as one
+    /// line), pushed as each piece closes. run() sorts it into board order.
+    no_change: Vec<(usize, Option<String>)>,
     /// Per task: the report a fix starts from, left by a review or a join.
     reports: Vec<Option<String>>,
     /// How many threads are in a step now.
@@ -285,6 +292,7 @@ impl Shared {
             held: [0, 0],
             ahead_done: [None, None],
             fails: vec![0; n],
+            no_change: Vec::new(),
             reports: vec![None; n],
             running: 0,
             stop: None,
@@ -303,13 +311,15 @@ impl Shared {
     }
 
     /// True when the run is over: nothing runs and nothing can start — every
-    /// task Joined, or no order is left and no join. A Stuck piece ends the
-    /// run only when nothing else can start.
+    /// task Joined or closed with nothing to change, or no order is left and
+    /// no join. A Stuck piece ends the run only when nothing else can start.
     fn over(&self) -> bool {
         if self.running > 0 {
             return false;
         }
-        if (0..self.board.len()).all(|t| self.board.state(t) == State::Joined) {
+        if (0..self.board.len())
+            .all(|t| matches!(self.board.state(t), State::Joined | State::NoChange))
+        {
             return true;
         }
         self.board.next(Agent::A) == Order::Wait
@@ -357,9 +367,11 @@ enum Outcome {
         files: Vec<String>,
         head: String,
     },
-    /// The worker failed, a write left no commit, or either left
-    /// uncommitted files: the copy was reset to the commit the step started
-    /// from.
+    /// A write that ended well with a clean copy and no commit: the piece
+    /// has nothing to change. Carries the whole answer of the worker.
+    NoCommit(String),
+    /// The worker failed, or either left uncommitted files: the copy was
+    /// reset to the commit the step started from.
     Bad(String),
     /// The hands broke in a way a retry cannot fix: the run stops.
     Fatal(String),
@@ -547,8 +559,11 @@ pub fn run(
         stop,
         check_fails,
         check_last,
+        mut no_change,
         ..
     } = lock.into_inner().expect("no thread is left to hold the lock");
+    // The pieces closed with nothing to change, in board order.
+    no_change.sort_by_key(|(id, _)| *id);
     // What each check ended with: the state of its last run in a join —
     // passed or failed; a check that never ran in any join is not needed.
     // A check that passed at the end after failing before carries its
@@ -576,6 +591,7 @@ pub fn run(
         ahead,
         checks,
         set_aside,
+        no_change,
         stopped: stop,
     })
 }
@@ -801,6 +817,32 @@ fn agent_thread<E>(
                                 .written(id, files)
                                 .expect("a Writing task closes");
                         }
+                        Outcome::NoCommit(answer) => {
+                            if st.fails[id] == 0 {
+                                // The first attempt: Bad as today, one retry.
+                                fail(
+                                    &mut st,
+                                    agent,
+                                    id,
+                                    &task.title,
+                                    &match answer_summary(&answer) {
+                                        Some(line) => {
+                                            format!("the worker left no commit; it said: {line}")
+                                        }
+                                        None => "the worker left no commit".to_string(),
+                                    },
+                                );
+                            } else {
+                                // The retry ended well with nothing to
+                                // change too: the piece is closed as having
+                                // nothing to change. It counts as done and
+                                // adds nothing to any join.
+                                st.board
+                                    .no_change(id)
+                                    .expect("a Writing task closes");
+                                st.no_change.push((id, answer_summary(&answer)));
+                            }
+                        }
                         Outcome::Bad(why) => fail(&mut st, agent, id, &task.title, &why),
                         Outcome::Fatal(why) => st.stop = Some(why),
                     }
@@ -852,6 +894,11 @@ fn agent_thread<E>(
                             st.tips[agent.index()] = Some(head);
                             st.board.fixed(id).expect("a Fixing task closes");
                             st.fixes += 1;
+                        }
+                        // A fix never ends with no commit: it always goes to
+                        // its join again.
+                        Outcome::NoCommit(_) => {
+                            unreachable!("a fix with no commit ends Ok")
                         }
                         Outcome::Bad(why) => fail(&mut st, agent, id, &task.title, &why),
                         Outcome::Fatal(why) => st.stop = Some(why),
@@ -1093,13 +1140,18 @@ fn write_or_fix(
                 head: start.commit,
             };
         }
-        let _ = hands.reset(agent, &start.commit);
-        // The reason names the whole answer the agent gave, when it has
-        // one; the answer itself never goes anywhere else.
-        return Outcome::Bad(match answer_summary(&answer) {
-            Some(line) => format!("the worker left no commit; it said: {line}"),
-            None => "the worker left no commit".to_string(),
-        });
+        if !work.left.is_empty() {
+            // Uncommitted files are never the nothing-to-change case: the
+            // write stays Bad as today.
+            let _ = hands.reset(agent, &start.commit);
+            return Outcome::Bad(format!(
+                "the worker left uncommitted files: {}",
+                work.left.join(", ")
+            ));
+        }
+        // A write that ended well with a clean copy and no commit: the
+        // piece has nothing to change. The answer goes to the caller.
+        return Outcome::NoCommit(answer);
     }
     if !work.left.is_empty() {
         let _ = hands.reset(agent, &start.commit);
